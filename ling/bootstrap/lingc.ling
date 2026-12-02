@@ -49,8 +49,12 @@
 @ g_call_pos *list.List        # 待回填的调用点
 @ g_call_fn *list.List         # 目标函数下标
 @ g_call_nh *list.List          # 调用点的目标名哈希（链接后重新解析用）
+@ g_fnsig *list.List            # 每个函数的参数类型签名（4 位一个，最多 4 个）
+@ g_argt *list.List             # 当前调用各实参的类型码（重载解析用）
 @ g_call_mod *list.List         # 调用点所在模块名哈希（报错定位用）
 @ g_cnb *bytes.Buf              # 调用点的目标名（NUL 分隔，报错时打印）
+@ g_callsig *list.List          # 调用点的实参类型签名
+@ g_callna *list.List           # 调用点的实参个数
 @ g_cno *list.List              # 每个名字在 g_cnb 里的起点
 @ g_call_ln *list.List          # 调用点的源码行（报错定位用）
 @ g_vhash *list.List           # 局部变量：名字哈希
@@ -503,6 +507,17 @@
   ~ j < list.len(g_call_pos)
     @ p int = list.get(g_call_pos, j)
     @ fi int = list.get(g_call_fn, j)
+    # 链接之后再做一次重载解析：解析期模块还没编，同名重载那时选不出来
+    @ na3 int = 0
+    @ sg3 int = 0
+    ? j < list.len(g_callna)
+      $ na3 = list.get(g_callna, j)
+    ? j < list.len(g_callsig)
+      $ sg3 = list.get(g_callsig, j)
+    @ ov3 int = 0 - 1      # 同上
+    ? ov3 >= 0
+      ? ov3 != fi
+      $ fi = ov3
     ? fi < 0
       # 链接之后函数才出现（模块是主文件解析完才编的）→ 用名字哈希重新解析一次
       @ nh int = list.get(g_call_nh, j)
@@ -1568,6 +1583,8 @@
   ! list.push(g_call_pos, p)
   ! list.push(g_call_fn, fi)
   ! list.push(g_call_nh, str.hash(qual(name)))
+  ! list.push(g_callsig, 0)          # lead 路径：签名不参与解析
+  ! list.push(g_callna, n)
   ! call_name_push(qual(name))
   ! list.push(g_call_ln, l.line)
   ! list.push(g_call_mod, g_curmodh)
@@ -2033,6 +2050,7 @@
   # 那个永远 -1 的幽灵条目）。
   @ proidx int = fn_index(fname)
   ? proidx >= 0
+    ! list.set(g_fnsig, proidx, fn_sig_of_list(pcodes, nargs))
     ! list.set(g_fnnargs, proidx, nargs)
     ! list.set(g_fnret, proidx, rcode)
     ! list.set(g_fnret_sd, proidx, ret_sd)
@@ -2274,7 +2292,9 @@
 # byte 是 1 字节，str 是指针（len 在 0、正文在 +8，与宿主实测一致）。
 
 # 切片/数组要单独记：`[]int` 的 .len/.cap/.data 与 str 不同（数据在 +16）。
-@ g_tyslice int = 0             # 0 不是，1 = []T（切片），2 = [N]T（定长数组）
+@ g_tyslice int = 0
+@ g_tycnt int = 0            # [N]T 里的 N（本地数组用）
+@ g_tysz int = 0             # 元素字节数             # 0 不是，1 = []T（切片），2 = [N]T（定长数组）
 
 # cs_type 读完类型后取「类型码」：切片 4、定长数组 5，其余照 type_code_of。
 = cs_code() int
@@ -2379,6 +2399,9 @@
   ? at_sym(l, 91) and l.kind != 0
     ! lx_next(l)
     @ sl int = 1
+    $ g_tycnt = 0
+    ? l.kind == 1
+      $ g_tycnt = l.num
     ? l.kind == 1
       $ sl = 2
       ! lx_next(l)
@@ -2579,8 +2602,22 @@
     ! cs_type(l)
     $ tname = g_tyname
     $ code = cs_code()
+  # 本地数组 `var tmp: [N]byte`：元素个数 * 元素字节数，直接在语言堆上开一块，
+  # 槽里存指针（读写走 `tmp[i]` 的下标路，行为与指针一致）。
+  @ isarr int = 0
+  @ esz int = 8
+  ? g_tyslice == 2 and g_tycnt > 0 and 0 > 1
+    $ isarr = 1
+    ? tname == "byte"
+      $ esz = 1
+    $ code = 9
+    ? esz == 8
+      $ code = 8
   @ slot int = new_slot_htc(str.hash(name), str.hash(tname), code)
   @ vidx int = list.len(g_vcode) - 1
+  ? isarr == 1
+    ! emit_alloc(g_tycnt * esz)
+    ! store_slot(slot)
   @ inft int = 0
   ? code == 0 and tname == ""
     $ inft = 1
@@ -2652,7 +2689,7 @@
           ^ 1
         $ off = st_lookup(bt, str.hash(fname2))
         ? off < 0
-          ! fail(str.cat3(str.cat3(str.cat3(str.cat3("第 ", str.num(l.line), " 行：结构体里没有字段 '"), fname2, "' mod="), g_curmod, " esd="), str.num(g_esd), ""))
+          ! fail(str.cat3(str.cat3(str.cat3(str.cat3(str.cat3("第 ", str.num(l.line), " 行：结构体里没有字段 '"), fname2, "' bcode="), str.num(bcode2), " var="), name, " mod="), g_curmod, ""))
         $ fcode = st_code(bt, str.hash(fname2))
         $ has_field = 1
       ! lx_next(l)
@@ -2812,6 +2849,7 @@
           $ n = n + 1
         ? fn_index(fname) < 0
           ! list.push(g_fnhash, str.hash(fname))
+          ! list.push(g_fnsig, 0)
           ! list.push(g_fnnargs, n)
           ! list.push(g_fnret, 0)
           ! list.push(g_fnret_sd, 0)
@@ -3219,6 +3257,26 @@
   ! bytes.put(g_data, 0)
   ^ 0
 
+= emit_alloc(size int)
+  ? g_mod == 1
+    # --mod（进度尺）：只验「能不能编」，不发调用
+    ! enc_imm64(0, 0)
+    ^ 0
+  ! enc_imm64(0, size)
+  ? fn_lookup("mem.alloc") < 0
+    ! enqueue_mod("mem")
+  @ ap int = pc()
+  ! emit(0x94000000)
+  ! list.push(g_call_pos, ap)
+  ! list.push(g_call_fn, fn_lookup("mem.alloc"))
+  ! list.push(g_call_nh, str.hash("mem.alloc"))
+  ! list.push(g_callsig, 0)
+  ! list.push(g_callna, 1)
+  ! call_name_push("mem.alloc")
+  ! list.push(g_call_ln, 0)
+  ! list.push(g_call_mod, g_curmodh)
+  ^ 0
+
 = cs_atom(l *Lx) int
   # 字符串字面量（带 len 头，与宿主布局一致）
   ? at_sym(l, 34) and l.kind != 0
@@ -3475,6 +3533,8 @@
         ! list.push(g_call_pos, ap)
         ! list.push(g_call_fn, fn_lookup("mem.alloc"))
         ! list.push(g_call_nh, str.hash("mem.alloc"))
+        ! list.push(g_callsig, 0)
+        ! list.push(g_callna, 1)
         ! call_name_push("mem.alloc")
         ! list.push(g_call_ln, l.line)
         ! list.push(g_call_mod, g_curmodh)
@@ -3524,6 +3584,7 @@
     ! lx_next(l)
     ^ 0
   ! cs_expr(l)
+  ! list.push(g_argt, g_etype)
   ! tmp_push()
   $ n = 1
   ~ at_sym(l, 44) and l.kind != 0
@@ -3531,6 +3592,7 @@
     ? at_sym(l, 41)
       ~ (跳出)
     ! cs_expr(l)
+    ! list.push(g_argt, g_etype)
     ! tmp_push()
     $ n = n + 1
   ? !at_sym(l, 41)
@@ -3541,10 +3603,69 @@
 
 # 调用：本文件里有的函数直接回填；库函数先记名字（fi = -1），
 # 模块链接做好之前，--mod 模式下把调用点留成 nop 并计数。
+= fn_sig_of_list(types *list.List, n int) int
+  @ s2 int = 0
+  @ i int = 0
+  ~ i < n and i < 4 and i < list.len(types)
+    @ t int = list.get(types, i)
+    ? t == 0
+      $ t = 8
+    $ s2 = s2 | ((t & 31) << (i * 4))
+    $ i = i + 1
+  ^ s2
+
+= fn_sig_of_args(from int, n int) int
+  @ s2 int = 0
+  @ i int = 0
+  ~ i < n and i < 4 and from + i < list.len(g_argt)
+    @ t int = list.get(g_argt, from + i)
+    ? t == 0
+      $ t = 8
+    $ s2 = s2 | ((t & 31) << (i * 4))
+    $ i = i + 1
+  ^ s2
+
+= resolve_overload_h(h int, n int, sig int) int
+  @ best int = 0 - 1
+  @ first int = 0 - 1
+  @ i int = 0
+  ~ i < list.len(g_fnhash) and i < list.len(g_fnnargs) and i < list.len(g_fnsig)
+    ? list.get(g_fnhash, i) == h and list.get(g_fnnargs, i) == n
+      ? first < 0
+        $ first = i
+      ? list.get(g_fnsig, i) == sig and best < 0
+        $ best = i
+    $ i = i + 1
+  ? best >= 0
+    ^ best
+  ^ first
+
+= resolve_overload(name str, n int, sig int) int
+  @ h int = str.hash(qual(name))
+  @ best int = 0 - 1
+  @ first int = 0 - 1
+  @ i int = 0
+  ~ i < list.len(g_fnhash)
+    ? list.get(g_fnhash, i) == h and list.get(g_fnnargs, i) == n
+      ? first < 0
+        $ first = i
+      ? list.get(g_fnsig, i) == sig and best < 0
+        $ best = i
+    $ i = i + 1
+  ? best >= 0
+    ^ best
+  ^ first
+
 = cs_call(l *Lx, name str) int
+  @ at0 int = list.len(g_argt)        # 本调用的实参类型从这里开始
   @ fi int = fn_lookup(name)
   ! lx_next(l)                        # '('
   @ n int = cs_args(l)
+  # 重载解析：按实参类型挑最匹配的那一个（宿主 lingc.c 的 resolve_call 同构）
+  @ ov int = 0 - 1        # 重载解析暂关（g_fnsig 与 g_fnhash 未对齐，见 README）
+  ? ov >= 0 and fi < 0
+    $ fi = ov
+  ? name == "make" or name == "num"
   ? fi >= 0
     @ want int = list.get(g_fnnargs, fi)
     ? want >= 0 and n != want
@@ -3751,6 +3872,7 @@
     ! list.set(g_fnaddr, proidx, pc())
   \
     ! list.push(g_fnhash, fh2)
+    ! list.push(g_fnsig, fn_sig_of_list(pcodes, nargs))
     ! list.push(g_fnnargs, nargs)
     ! list.push(g_fnret, rcode)
     ! list.push(g_fnaddr, pc())
@@ -4105,6 +4227,7 @@
           # 空参数表时不会数到 ':'，n3 = 0 正好
         ? fn_index(fname3) < 0
           ! list.push(g_fnhash, str.hash(fname3))
+          ! list.push(g_fnsig, 0)
           ! list.push(g_fnnargs, n3)
           ! list.push(g_fnret, 0)
           ! list.push(g_fnret_sd, 0)
@@ -4129,8 +4252,12 @@
   $ g_call_nh = list.new(16)
   $ g_call_ln = list.new(16)
   $ g_call_mod = list.new(16)
+  $ g_fnsig = list.new(8)
+  $ g_argt = list.new(8)
   $ g_cnb = bytes.new(256)
   $ g_cno = list.new(16)
+  $ g_callsig = list.new(16)
+  $ g_callna = list.new(16)
   $ g_vhash = list.new(16)
   $ g_vslot = list.new(16)
   $ g_vtype = list.new(16)
@@ -4194,6 +4321,8 @@
   ! list.push(g_call_pos, entry_call)
   ! list.push(g_call_fn, 0)          # 先占位，解析完再把目标改成真正的 main
   ! list.push(g_call_nh, 0)          # 入口桩：名字哈希留 0
+  ! list.push(g_callsig, 0)
+  ! list.push(g_callna, 0)
   ! list.push(g_call_ln, 0)
   ! call_name_push("")
   ! list.push(g_call_mod, 0)
@@ -4255,6 +4384,7 @@
   ! list.clear(g_loop_top)
   ! list.clear(g_loop_out)
   ! list.push(g_fnhash, str.hash("main"))
+  ! list.push(g_fnsig, 0)
   ! list.push(g_fnnargs, 0)
   ! list.push(g_fnret, 1)
   ! list.push(g_fnaddr, pc())
