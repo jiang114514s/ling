@@ -14,6 +14,17 @@
 > AArch64 指令与 ELF、编译一个算术子集；目标是让它编译自己。进度与路线图见
 > [bootstrap/README.md](bootstrap/README.md)。
 
+## 下载（免装包）
+
+Windows x64 直接下 zip 解压就用，里面 `bin/ling.exe` 自带 AArch64 解释器，
+写一个 `x.ling` 然后 `ling run x.ling` —— 和 Python 的用法一样：
+
+- `https://github.com/jiang114514s/ling/releases/download/v1.7.0/ling-1.7.0-win64.zip`
+  （sha256 `81752752900a0cc29de2a553652195ff162861f7fee0ee8ebdc57cebb2835f17`，274803 字节）
+
+源码仓库：GitHub <https://github.com/jiang114514s/ling> ·
+GitCode <https://gitcode.com/jiang114/ling>（同一棵树，两个镜像）。
+
 ## 它跑在哪些系统上
 
 | `--target=` | 容器 | 系统调用约定 | 验证程度 |

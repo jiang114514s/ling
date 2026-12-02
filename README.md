@@ -34,6 +34,19 @@ releases/        发布说明与校验和
 IDE/ide.py        一个网页版迷你 IDE（http.server + 内嵌 HTML）
 ```
 
+## 仓库与下载
+
+| 在哪 | 地址 |
+|---|---|
+| GitHub（主） | <https://github.com/jiang114514s/ling> |
+| GitCode（镜像） | <https://gitcode.com/jiang114/ling> |
+| Windows 免装包 | <https://github.com/jiang114514s/ling/releases/download/v1.7.0/ling-1.7.0-win64.zip> |
+
+免装包解压即用，里面是 `ling.exe`（自带 AArch64 解释器，x86-64 Windows 上直接跑
+`.ling` 产物）、`lingc.exe`（编译器）、`rt/`、`tests/`、`上手/` 和文档；
+sha256 = `81752752900a0cc29de2a553652195ff162861f7fee0ee8ebdc57cebb2835f17`（274803 字节）。
+和 Python 的用法一样：写好 `x.ling`，`ling run x.ling` 就跑，`ling build x.ling` 出可执行文件。
+
 ## 支持的目标
 
 | `-t` | 容器 | 系统调用约定 | 验证程度 |
@@ -58,16 +71,18 @@ export LING_HOME=$PWD/rt
 lingc -t darwin -o hello.macho examples/hello.ling   # 编给 macOS/ARM
 ```
 
-在 x86-64 Windows 上也能干活（只能交叉编译，不能执行产物）：
+在 x86-64 Windows 上也能编**也能跑**：`ling.exe` 内嵌了一个 AArch64 解释器
+（`src/a64vm.c`），同一份产物不用 ARM 机器就能执行，和 Linux/Android 上逐字一致。
 
 ```powershell
 cd ling
 powershell -File scripts\build_win.ps1      # 用 tcc/gcc/clang 任一个编出 lingc.exe
 powershell -File scripts\check_win.ps1      # 10 道编译侧/执行侧门禁
+powershell -File scripts\pack_win.ps1       # 打出 dist\ling-<版本>-win64\ 和 zip
 ```
 
-执行侧靠 `tools/a64run.py`（只认 lingc 代码生成形状的迷你 AArch64 解释器）+
-`tools/a64check.py`，在没有 ARM 机器的机器上也能跑 `tests/*.ling` 的逐字比对。
+执行侧另有一份 Python 版解释器 `tools/a64run.py`（只认 lingc 代码生成形状）+
+`tools/a64check.py`，用于交叉验证 C 解释器的行为。
 
 ## 语言速览（引线形式）
 
