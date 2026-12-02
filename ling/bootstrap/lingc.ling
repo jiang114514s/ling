@@ -92,6 +92,14 @@
 @ g_cline int = 0               # 最近一次读到的源码行（报错定位用）
 @ g_scan *Lx = null             # 前瞻/预扫描用的临时词法器（避免每条语句都新分配）
 @ g_imp_name *list.List         # 经典形式的 import 模块名（链接用）
+@ g_curmod str = ""             # 当前正在编译的模块名（空 = 主文件）
+@ g_curmodh int = 0             # 同上，哈希形式（0 = 主文件）
+@ g_modhash *list.List          # 已经编译过的模块（去重用）
+@ g_pend_buf *bytes.Buf        # 待链接模块名（NUL 分隔，主文件解析完再链接）
+@ g_pend_off *list.List         # 每个名字在缓冲里的起点
+@ HEAP_SIZE int = 4194304         # 语言堆大小（.bss 里那段）
+@ g_heap_pos *list.List         # heap_base() 的 movz/movk 位置（链接时回填）
+
 @ g_rt_dir str = "rt/common"    # rt 模块目录（--rt 覆盖）：读 import 的签名要用
 @ g_ext_name *list.List         # 已读到的库函数：限定名哈希（"str.slice"）
 @ g_ext_args *list.List         # 参数个数（-1 = 不知道）
@@ -573,7 +581,6 @@
       ^ list.get(g_vslot, i)
     $ i = i - 1
   ^ 0 - 1
-
 # 查变量的类型名哈希（0 = 声明时没写类型）
 = var_type(name str) int
   @ h int = str.hash(name)
@@ -751,8 +758,21 @@
 #
 # 未初始化的全局落 .bss（memsz > filesz，内核零填充）。
 
-= glob_addr(name str) int
+# 全局名解析：先裸名，再「本模块.名字」。模块里的全局登记成限定名，
+# 所以三个访问器（addr/type/code）都从这一个入口拿哈希。
+= glob_h(name str) int
   @ h int = str.hash(name)
+  @ i int = list.len(g_globhash) - 1
+  ~ i >= 0
+    ? list.get(g_globhash, i) == h
+      ^ h
+    $ i = i - 1
+  ? g_curmodh != 0
+    ^ str.hash(str.cat3(g_curmod, ".", name))
+  ^ h
+
+= glob_addr(name str) int
+  @ h int = glob_h(name)
   @ i int = list.len(g_globhash) - 1
   ~ i >= 0
     ? list.get(g_globhash, i) == h
@@ -761,7 +781,7 @@
   ^ 0 - 1
 
 = glob_type(name str) int
-  @ h int = str.hash(name)
+  @ h int = glob_h(name)
   @ i int = list.len(g_globhash) - 1
   ~ i >= 0
     ? list.get(g_globhash, i) == h
@@ -782,7 +802,7 @@
 
 # 全局变量的类型码
 = glob_code(name str) int
-  @ h int = str.hash(name)
+  @ h int = glob_h(name)
   @ i int = list.len(g_globhash) - 1
   ~ i >= 0
     ? list.get(g_globhash, i) == h
@@ -1509,7 +1529,7 @@
     ! tmp_pop(j)
 
 = gen_call(l *Lx, name str) int
-  @ fi int = fn_index(name)
+  @ fi int = fn_lookup(name)
   ! lx_next(l)
   @ n int = parse_args(l)
   ? fi >= 0
@@ -2070,7 +2090,7 @@
   ! parse_type_ref(l)
   @ tname str = g_tyname
   @ code int = type_code_of(tname, g_tystar)
-  @ addr int = glob_add(name, tname, code)
+  @ addr int = glob_add(qual(name), tname, code)
   ? at_sym(l, 61) and l.tokbol == 0
     ! lx_next(l)
     # 字符串常量初值：字符串本体（带 len 头）放进 rodata 尾部，
@@ -3220,19 +3240,73 @@
       ! enc_imm64(0, sz)
       $ g_etype = 1
       ^ 0
+    ? name == "heap_base" and at_sym(l, 40)
+      # 语言堆的起点：地址要等 link 时才知道（全局数据之后），先发 4 条占位
+      ! lx_next(l)
+      ? !at_sym(l, 41)
+        ! fail("heap_base 的括号没闭合")
+        ^ 1
+      ! lx_next(l)
+      @ hp int = pc()
+      ! emit(enc_movz(0, 0))
+      ! emit(enc_movk(0, 0, 16))
+      ! emit(enc_movk(0, 0, 32))
+      ! emit(enc_movk(0, 0, 48))
+      ! list.push(g_heap_pos, hp)
+      $ g_etype = 9
+      ^ 0
+    ? name == "heap_size" and at_sym(l, 40)
+      ! lx_next(l)
+      ? !at_sym(l, 41)
+        ! fail("heap_size 的括号没闭合")
+        ^ 1
+      ! lx_next(l)
+      ! enc_imm64(0, HEAP_SIZE)
+      $ g_etype = 1
+      ^ 0
+    ? name == "sys_raw" and at_sym(l, 40)
+      # sys_raw(nr, a, b, c)：x8 = nr，x0..x2 = 参数，svc #0
+      ! lx_next(l)
+      @ sn int = cs_args(l)
+      ? sn > 4
+        ! fail("sys_raw 最多 3 个参数")
+        ^ 1
+      ! place_args(sn)
+      ! emit(0xAA0003E8)              # mov x8, x0（调用号）
+      ? sn >= 2
+        ! emit(0xAA0103E0)            # mov x0, x1
+      ? sn >= 3
+        ! emit(0xAA0203E1)            # mov x1, x2
+      ? sn >= 4
+        ! emit(0xAA0303E2)            # mov x2, x3
+      ! emit(enc_svc(0))
+      $ g_etype = 1
+      ^ 0
     ? name == "alloc" and at_sym(l, 40)
-      # `alloc(T)`：宿主是「按 T 的大小分配并清零」。这里先只把类型信息记下来
-      # （--mod 阶段产物不跑，字段偏移才是编译期要的），等 mem.alloc 链接进来再做真分配。
+      # `alloc(T)`：按 sizeof(T) 从语言堆分配。链接了 mem.alloc 就是真分配；
+      # --mod（进度尺）下先留 0，只把类型信息记下来。
       ! lx_next(l)
       ! cs_type(l)
       @ ac int = cs_code()
       @ asd int = str.hash(g_tyname)
+      @ asz int = st_size(asd)
+      ? asz < 8
+        $ asz = 8
       ? !at_sym(l, 41)
         ! fail("alloc 的括号没闭合")
         ^ 1
       ! lx_next(l)
-      ! enc_imm64(0, 0)
-      $ g_unsup = g_unsup + 1
+      ? g_mod == 1
+        ! enc_imm64(0, 0)
+        $ g_unsup = g_unsup + 1
+      \
+        ! enc_imm64(0, asz)
+        ? fn_lookup("mem.alloc") < 0
+          ! enqueue_mod("mem")
+        @ ap int = pc()
+        ! emit(0x94000000)
+        ! list.push(g_call_pos, ap)
+        ! list.push(g_call_fn, fn_lookup("mem.alloc"))
       $ g_etype = ac
       $ g_esd = asd
       ^ 0
@@ -3297,7 +3371,7 @@
 # 调用：本文件里有的函数直接回填；库函数先记名字（fi = -1），
 # 模块链接做好之前，--mod 模式下把调用点留成 nop 并计数。
 = cs_call(l *Lx, name str) int
-  @ fi int = fn_index(name)
+  @ fi int = fn_lookup(name)
   ! lx_next(l)                        # '('
   @ n int = cs_args(l)
   ? fi >= 0
@@ -3339,7 +3413,10 @@
       $ q0 = q0 + 1
     @ imn str = str.slice(l.src, s0, q0)
     ! list.push(g_imp_name, str.hash(imn))
-    ! scan_mod(imn)
+    ? g_mod == 1
+      ! scan_mod(imn)          # --mod：只读签名，不链接（进度尺用）
+    \
+      ! link_mod(imn)            # 真链接：模块函数体也编进产物
     $ l.pos = q0 + 1
     $ l.pend = q0 + 1
     ! lx_next(l)
@@ -3405,7 +3482,7 @@
   ! cs_type(l)
   @ tname str = g_tyname
   @ code int = type_code_of(tname, g_tystar)
-  @ addr int = glob_add(name, tname, code)
+  @ addr int = glob_add(qual(name), tname, code)
   ? at_sym(l, 61) and lx_at(l, 0) != 61
     ! lx_next(l)
     ? at_sym(l, 34) and l.kind != 0
@@ -3488,6 +3565,7 @@
     ! list.push(g_fnnargs, nargs)
     ! list.push(g_fnret, rcode)
     ! list.push(g_fnaddr, pc())
+    ! list.push(g_fnret_sd, ret_sd)
 
   $ g_nslot = 0
   $ g_tmpsz = 0
@@ -3582,19 +3660,23 @@
 
 = ext_apply(qname str)
   @ i int = ext_find(qname)
-
   ? i < 0
     # 没命中：按限定名的模块前缀现读一次签名表。宿主对 sys/mem/str/io 是
     # 「自动补载」的，rt 里也确实有人不写 import 就用（bytes.ling 用 str.make
     # 却只 import "mem"）。这里等价处理。
     @ dot int = cstr_dot(qname)
     ? dot > 0
-      ! scan_mod(str.slice(qname, 0, dot))
+      @ mpfx str = str.slice(qname, 0, dot)
+      ? g_mod == 1
+        ! scan_mod(mpfx)
+      \
+        ! link_mod(mpfx)           # 真链接：需要的模块（含隐式依赖）也编进来
       $ i = ext_find(qname)
   ? i < 0
     ^ 0
   $ g_etype = list.get(g_ext_ret, i)
   $ g_esd = list.get(g_ext_sd, i)
+  ^ 0
   ^ 0
 
 # 扫一个模块源码里的 `fn 名字(参数…) -> 类型` 声明
@@ -3637,15 +3719,110 @@
     ! lx_next(l)
   ^ 0
 
+# ── 模块链接 ──────────────────────────────────────────────────────────
+#
+# `import "x"` 现在是**真链接**：读 rt 里的源码、连带它的 import 一起编进同一个产物。
+# 名字修饰用「模块.函数」（`str.make`），模块内部的不限定调用先查 `本模块.名字`，
+# 再退回裸名 —— 和宿主 lingc.c 的 name_score（3 = 限定名/本模块，1 = 裸名）同构。
+#
+# 还没做的：按需链接（DCE）。现在是整模块全编，量小；全库 381 个 + 自身 154 个
+# 会越过 MAXFUNCS 512，那时再按可达性裁。
+
+= enqueue_mod(name str)
+  @ off int = bytes.len(g_pend_buf)
+  ! bytes.put_str(g_pend_buf, name)
+  ! bytes.put(g_pend_buf, 0)
+  ! list.push(g_pend_off, off)
+  ^ 0
+
+# 主文件解析完之后统一链接：**不能在解析中途链接** —— 模块编译会清空/重建
+# 当前函数的槽位表，正在解析的那个函数会被搅坏（实测报「行 108：'i' 没有声明过」）。
+= process_pending()
+  @ i int = 0
+  ~ i < list.len(g_pend_off) and g_err == 0
+    @ off int = list.get(g_pend_off, i)
+    @ endp int = off
+    ~ endp < bytes.len(g_pend_buf) and bytes.at(g_pend_buf, endp) != 0
+      $ endp = endp + 1
+    @ nm str = str.from_bytes(g_pend_buf.d, bytes.len(g_pend_buf))
+    @ nm2 str = str.slice(nm, off, endp)
+    ! link_mod(nm2)
+    $ i = i + 1
+  ^ 0
+
+= mod_seen(name str) int
+  @ h int = str.hash(name)
+  @ i int = 0
+  ~ i < list.len(g_modhash)
+    ? list.get(g_modhash, i) == h
+      ^ 1
+    $ i = i + 1
+  ^ 0
+
+= link_mod(name str)
+  ? mod_seen(name) == 1
+    ^ 0
+  ! list.push(g_modhash, str.hash(name))
+  @ path str = str.cat3(g_rt_dir, "/", str.cat3(name, ".ling", ""))
+  ? g_sigbuf == null
+    $ g_sigbuf = mem.alloc(65536)
+  @ n int = fs.read(path, g_sigbuf, 65536)
+  ? n <= 0
+    # 找不到文件：只当「没有签名」，不报错（--mod 阶段允许缺）
+    ^ 0
+  @ src str = str.from_bytes(g_sigbuf, n)
+  ! scan_sig(name, src)
+  @ savemod str = g_curmod
+  @ savemodh int = g_curmodh
+  $ g_curmod = name
+  $ g_curmodh = str.hash(name)
+  @ l *Lx = lx_new(src)
+  ! lx_next(l)
+  ! cs_file(l)
+  $ g_curmod = savemod
+  $ g_curmodh = savemodh
+  ^ 0
+
+# 限定名：模块里的函数/全局登记成 `模块.名字`；主文件不修饰
+= qual(name str) str
+  ? g_curmodh == 0
+    ^ name
+  ^ str.cat3(g_curmod, ".", name)
+
+# 调用解析：先按给的（可能已限定的）名字查，再查「本模块.名字」
+= fn_lookup(name str) int
+  @ fi int = fn_index(name)
+  ? fi >= 0
+    ^ fi
+  ? g_curmodh != 0
+    @ q int = fn_index(str.cat3(g_curmod, ".", name))
+    ? q >= 0
+      ^ q
+  ^ 0 - 1
+
+# 全局变量解析：同上（先限定名，再裸名）
+= glob_lookup(name str) int
+  @ ga int = glob_addr(name)
+  ? ga >= 0
+    ^ ga
+  ? g_curmodh != 0
+    @ q int = glob_addr(str.cat3(g_curmod, ".", name))
+    ? q >= 0
+      ^ q
+  ^ 0 - 1
+
 # 读一个模块文件并扫签名。找不到文件就静默跳过（--mod 阶段允许缺）
 = scan_mod(modname str)
+  ! io.println(str.cat3("DBG scan_mod ", modname, ""))
   @ path str = str.cat3(g_rt_dir, "/", str.cat3(modname, ".ling", ""))
   ? g_sigbuf == null
     $ g_sigbuf = mem.alloc(65536)
   @ n int = fs.read(path, g_sigbuf, 65536)
   ? n <= 0
     ^ 0
+  ! io.println(str.cat3(str.cat3("DBG read ", modname, " n="), str.num(n), ""))
   ! scan_sig(modname, str.from_bytes(g_sigbuf, n))
+  ! io.println(str.cat3("DBG sig done ", modname, ""))
   ^ 0
 
 # 方言判据：第一个 token 是经典形式的关键字就当经典形式。
@@ -3742,6 +3919,12 @@
   # 分配晚了就是往 null 上写字段（实测整条编译链变成死循环）。
   $ g_scan = lx_new("")
   $ g_imp_name = list.new(8)
+  $ g_modhash = list.new(16)
+  $ g_pend_buf = bytes.new(256)
+  $ g_pend_off = list.new(16)
+  $ g_heap_pos = list.new(8)
+  $ g_curmod = ""
+  $ g_curmodh = 0
   $ g_ext_name = list.new(16)
   $ g_ext_args = list.new(16)
   $ g_ext_ret = list.new(16)
