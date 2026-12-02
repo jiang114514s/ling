@@ -1,4 +1,5 @@
 # 翎的自举编译器 · 第三步：能编译带函数/变量/控制流的程序
+# 翎的自举编译器 · 第三步：能编译带函数/变量/控制流的程序
 #
 # 它读一份 .ling 源文件，自己做词法、语法、代码生成、标号回填，自己写 ELF 容器。
 #
@@ -47,6 +48,7 @@
 @ g_fx_cond *list.List         # -1 = b，0..15 = b.cond 的条件码
 @ g_call_pos *list.List        # 待回填的调用点
 @ g_call_fn *list.List         # 目标函数下标
+@ g_call_nh *list.List          # 调用点的目标名哈希（链接后重新解析用）
 @ g_vhash *list.List           # 局部变量：名字哈希
 @ g_vslot *list.List           # 局部变量：槽号
 @ g_vtype *list.List           # 局部变量：类型名哈希（0 = 无类型信息）
@@ -493,6 +495,12 @@
     @ p int = list.get(g_call_pos, j)
     @ fi int = list.get(g_call_fn, j)
     ? fi < 0
+      # 链接之后函数才出现（模块是主文件解析完才编的）→ 用名字哈希重新解析一次
+      @ nh int = list.get(g_call_nh, j)
+      ? nh != 0
+        $ fi = fn_index_h(nh)
+    ? fi < 0
+      ? g_mod == 1
       ? g_mod == 1
         ! wr32(p, 0xD503201F)
         $ j = j + 1
@@ -1546,6 +1554,7 @@
   ! emit(0x94000000)
   ! list.push(g_call_pos, p)
   ! list.push(g_call_fn, fi)
+  ! list.push(g_call_nh, str.hash(name))
   ^ 0
 
 # ── 条件：算完留下标志位 ──────────────────────────────────────────────
@@ -3307,6 +3316,7 @@
         ! emit(0x94000000)
         ! list.push(g_call_pos, ap)
         ! list.push(g_call_fn, fn_lookup("mem.alloc"))
+        ! list.push(g_call_nh, str.hash("mem.alloc"))
       $ g_etype = ac
       $ g_esd = asd
       ^ 0
@@ -3391,6 +3401,7 @@
   ! emit(0x94000000)
   ! list.push(g_call_pos, p)
   ! list.push(g_call_fn, fi)
+  ! list.push(g_call_nh, str.hash(name))
   ? fi < 0
     $ g_unsup = g_unsup + 1
   ^ 0
@@ -3416,7 +3427,7 @@
     ? g_mod == 1
       ! scan_mod(imn)          # --mod：只读签名，不链接（进度尺用）
     \
-      ! link_mod(imn)            # 真链接：模块函数体也编进产物
+      ! enqueue_mod(imn)        # 真链接：先入队，主文件解析完统一编
     $ l.pos = q0 + 1
     $ l.pend = q0 + 1
     ! lx_next(l)
@@ -3512,8 +3523,9 @@
     ! fail("fn 后面要跟函数名")
     ^ 1
   @ fname str = l.name
-  @ fh2 int = str.hash(fname)
   ! lx_next(l)
+  @ fq str = qual(fname)
+  @ fh2 int = str.hash(fq)
   @ pnames *list.List = list.new(4)
   @ ptypes *list.List = list.new(4)
   @ pcodes *list.List = list.new(4)
@@ -3554,7 +3566,7 @@
     ? rcode == 8 or rcode == 9 or rcode == 4 or rcode == 5
       $ ret_sd = str.hash(g_tyname)
 
-  @ proidx int = fn_index(fname)
+  @ proidx int = fn_index(fq)
   ? proidx >= 0
     ! list.set(g_fnnargs, proidx, nargs)
     ! list.set(g_fnret, proidx, rcode)
@@ -3670,7 +3682,7 @@
       ? g_mod == 1
         ! scan_mod(mpfx)
       \
-        ! link_mod(mpfx)           # 真链接：需要的模块（含隐式依赖）也编进来
+        ! enqueue_mod(mpfx)        # 需要的模块也入队
       $ i = ext_find(qname)
   ? i < 0
     ^ 0
@@ -3790,6 +3802,14 @@
   ^ str.cat3(g_curmod, ".", name)
 
 # 调用解析：先按给的（可能已限定的）名字查，再查「本模块.名字」
+= fn_index_h(h int) int
+  @ i int = 0
+  ~ i < list.len(g_fnhash)
+    ? list.get(g_fnhash, i) == h
+      ^ i
+    $ i = i + 1
+  ^ 0 - 1
+
 = fn_lookup(name str) int
   @ fi int = fn_index(name)
   ? fi >= 0
@@ -3813,16 +3833,13 @@
 
 # 读一个模块文件并扫签名。找不到文件就静默跳过（--mod 阶段允许缺）
 = scan_mod(modname str)
-  ! io.println(str.cat3("DBG scan_mod ", modname, ""))
   @ path str = str.cat3(g_rt_dir, "/", str.cat3(modname, ".ling", ""))
   ? g_sigbuf == null
     $ g_sigbuf = mem.alloc(65536)
   @ n int = fs.read(path, g_sigbuf, 65536)
   ? n <= 0
     ^ 0
-  ! io.println(str.cat3(str.cat3("DBG read ", modname, " n="), str.num(n), ""))
   ! scan_sig(modname, str.from_bytes(g_sigbuf, n))
-  ! io.println(str.cat3("DBG sig done ", modname, ""))
   ^ 0
 
 # 方言判据：第一个 token 是经典形式的关键字就当经典形式。
@@ -3885,6 +3902,7 @@
   $ g_fx_cond = list.new(16)
   $ g_call_pos = list.new(16)
   $ g_call_fn = list.new(16)
+  $ g_call_nh = list.new(16)
   $ g_vhash = list.new(16)
   $ g_vslot = list.new(16)
   $ g_vtype = list.new(16)
@@ -3947,6 +3965,7 @@
   ! emit(enc_svc(0))
   ! list.push(g_call_pos, entry_call)
   ! list.push(g_call_fn, 0)          # 先占位，解析完再把目标改成真正的 main
+  ! list.push(g_call_nh, 0)          # 入口桩：名字哈希留 0
 
   @ nfn int = 0
   ? g_classic == 1
@@ -3971,6 +3990,8 @@
         ! fail(str.cat3("第 ", str.num(l.line), " 行：顶层只认 '> 引入'、': 结构体' 和 '= 函数'"))
         ^ 1
 
+  # 主文件解析完：把排队等着链接的模块编进来（不能在解析中途编，见 process_pending 注释）
+  ! process_pending()
   ? g_err != 0
     ^ 1
   ? nfn == 0
