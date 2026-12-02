@@ -49,6 +49,7 @@
 @ g_call_pos *list.List        # 待回填的调用点
 @ g_call_fn *list.List         # 目标函数下标
 @ g_call_nh *list.List          # 调用点的目标名哈希（链接后重新解析用）
+@ g_call_ln *list.List          # 调用点的源码行（报错定位用）
 @ g_vhash *list.List           # 局部变量：名字哈希
 @ g_vslot *list.List           # 局部变量：槽号
 @ g_vtype *list.List           # 局部变量：类型名哈希（0 = 无类型信息）
@@ -103,6 +104,7 @@
 @ g_heap_pos *list.List         # heap_base() 的 movz/movk 位置（链接时回填）
 
 @ g_rt_dir str = "rt/common"    # rt 模块目录（--rt 覆盖）：读 import 的签名要用
+@ g_rt_sys str = "rt/linux"     # 后端 sys.ling 所在目录（--rtsys 覆盖）
 @ g_ext_name *list.List         # 已读到的库函数：限定名哈希（"str.slice"）
 @ g_ext_args *list.List         # 参数个数（-1 = 不知道）
 @ g_ext_ret *list.List          # 返回类型码
@@ -506,7 +508,7 @@
         $ j = j + 1
         ~ (继续)
       \
-        ! fail("调用了还没链接的库函数（模块链接还没做）")
+        ! fail(str.cat3(str.cat3(str.cat3(str.cat3("调用了还没链接的库函数 mod=", g_curmod, " line="), str.num(list.get(g_call_ln, j)), " hash="), str.num(list.get(g_call_nh, j)), " p="), str.num(p), ""))
         ^ 1
     @ target int = list.get(g_fnaddr, fi)
     ? target < 0
@@ -1555,6 +1557,7 @@
   ! list.push(g_call_pos, p)
   ! list.push(g_call_fn, fi)
   ! list.push(g_call_nh, str.hash(name))
+  ! list.push(g_call_ln, l.line)
   ^ 0
 
 # ── 条件：算完留下标志位 ──────────────────────────────────────────────
@@ -1784,7 +1787,7 @@
         ^ 1
       $ off = st_lookup(base_type, str.hash(fname2))
       ? off < 0
-        ! fail(str.cat3(str.cat3(str.cat3("第 ", str.num(l.line), " 行：这个结构体里没有字段 '"), fname2, "'"), "", ""))
+        ! fail(str.cat3("第 ", str.num(l.line), " 行：结构体里没有字段（lead）"))
         ^ 1
       $ fcode = st_code(base_type, str.hash(fname2))
     ! lx_next(l)
@@ -2624,8 +2627,7 @@
           ^ 1
         $ off = st_lookup(bt, str.hash(fname2))
         ? off < 0
-          ! fail(str.cat3(str.cat3(str.cat3("第 ", str.num(l.line), " 行：这个结构体里没有字段 '"), fname2, "'"), "", ""))
-          ^ 1
+          ! fail(str.cat3(str.cat3(str.cat3(str.cat3("第 ", str.num(l.line), " 行：结构体里没有字段 '"), fname2, "' mod="), g_curmod, " esd="), str.num(g_esd), ""))
         $ fcode = st_code(bt, str.hash(fname2))
         $ has_field = 1
       ! lx_next(l)
@@ -3127,7 +3129,7 @@
     ^ 0
   @ off int = st_lookup(g_esd, fhash)
   ? off < 0
-    ! fail(str.cat3(str.cat3(str.cat3("第 ", str.num(l.line), " 行：这个结构体里没有字段 '"), fraw, "'"), "", ""))
+    ! fail(str.cat3(str.cat3(str.cat3(str.cat3("第 ", str.num(l.line), " 行：结构体里没有字段 '"), fraw, "' mod="), g_curmod, " esd="), str.num(g_esd), ""))
     ^ 1
   ! emit(enc_ldr_x0_field(off))
   $ g_etype = st_code(g_esd, fhash)
@@ -3249,6 +3251,75 @@
       ! enc_imm64(0, sz)
       $ g_etype = 1
       ^ 0
+    ? name == "memcpy" and at_sym(l, 40)
+      # memcpy(dst, src, n)：逐字节拷。三个参数先求值，再循环。
+      ! lx_next(l)
+      @ mn int = cs_args(l)
+      ! place_args(mn)
+      @ lp int = new_label()
+      @ le int = new_label()
+      ! emit(0xAA0003E5)              # mov x5, x0  dst
+      ! emit(0xAA0103E6)              # mov x6, x1  src
+      ! emit(0xAA0203E7)              # mov x7, x2  n
+      ! place(lp)
+      ! emit(0xF10004FF)              # cmp x7, #1
+      ! jmp_cond(le, 11)              # lt → 结束
+      ! emit(0x394000C8)              # ldrb w8, [x6]
+      ! emit(0x390000A8)              # strb w8, [x5]
+      ! emit(0x910004A5)              # add x5, x5, #1
+      ! emit(0x910004C6)              # add x6, x6, #1
+      ! emit(0xD10004E7)              # sub x7, x7, #1
+      ! jmp(lp)
+      ! place(le)
+      ! enc_imm64(0, 0)
+      $ g_etype = 0
+      ^ 0
+    ? name == "addr_of" and at_sym(l, 40)
+      # addr_of(x) / addr_of(x[i])：把地址算进 x0（sys.ling 用它取 timespec）
+      ! lx_next(l)
+      ? !(l.kind == 2)
+        ! fail("addr_of 需要一个变量或 a[i]")
+        ^ 1
+      @ av str = l.name
+      ! lx_next(l)
+      @ vslot int = var_slot(av)
+      @ vga int = 0 - 1
+      ? vslot < 0
+        $ vga = glob_lookup(av)
+        ? vga < 0
+          ! fail(str.cat3(str.cat3("addr_of：'", av, "' 没有声明过"), "", ""))
+          ^ 1
+      ! cs_lvalue_addr(av, vslot, vga)
+      @ aesz int = 8
+      ? var_code(av) == 9
+        $ aesz = 1
+      ? at_sym(l, 91) and l.kind != 0
+        ! emit(enc_ldr_x1())
+        ! emit(enc_mov_x0_x1())
+        ! tmp_push()
+        ! lx_next(l)
+        ! cs_expr(l)
+        ? !at_sym(l, 93)
+          ! fail("addr_of 的下标没闭合")
+          ^ 1
+        ! lx_next(l)
+        ! tmp_pop(1)
+        ? aesz == 1
+          ! emit(enc_add_x1_x1_x0())
+        \
+          ! emit(enc_lsl3_x0())
+          ! emit(enc_add_x1_x1_x0())
+      \
+        ? vslot >= 0
+        ! emit(enc_mov_x0_x1())
+      ! emit(enc_mov_x0_x1())
+      ? !at_sym(l, 41)
+        ! fail("addr_of 的括号没闭合")
+        ^ 1
+      ! lx_next(l)
+      $ g_etype = 8
+      $ g_esd = 0
+      ^ 0
     ? name == "heap_base" and at_sym(l, 40)
       # 语言堆的起点：地址要等 link 时才知道（全局数据之后），先发 4 条占位
       ! lx_next(l)
@@ -3317,6 +3388,7 @@
         ! list.push(g_call_pos, ap)
         ! list.push(g_call_fn, fn_lookup("mem.alloc"))
         ! list.push(g_call_nh, str.hash("mem.alloc"))
+        ! list.push(g_call_ln, l.line)
       $ g_etype = ac
       $ g_esd = asd
       ^ 0
@@ -3402,6 +3474,7 @@
   ! list.push(g_call_pos, p)
   ! list.push(g_call_fn, fi)
   ! list.push(g_call_nh, str.hash(name))
+  ! list.push(g_call_ln, l.line)
   ? fi < 0
     $ g_unsup = g_unsup + 1
   ^ 0
@@ -3771,6 +3844,26 @@
     $ i = i + 1
   ^ 0
 
+# 先把本模块的 import 全部链接掉：库里的结构体（`Head` 在 str.ling 里）必须在
+# 编译本模块的函数体**之前**就登记好，否则 `var h: *Head` 当场找不到字段表。
+= link_imports_of(src str)
+  @ l *Lx = g_scan
+  ! lx_reset(l, src)
+  ! lx_next(l)
+  ~ l.kind != 0 and g_err == 0
+    ? cs_kw(l, "import")
+      ! lx_next(l)
+      ? l.kind == 3 and l.sym == 34
+        @ s0 int = l.pos
+        @ q0 int = s0
+        ~ q0 < l.src.len and cast(int, l.src.data[q0]) != 34
+          $ q0 = q0 + 1
+        ! link_mod(str.slice(l.src, s0, q0))
+        $ l.pos = q0 + 1
+        $ l.pend = q0 + 1
+    ! lx_next(l)
+  ^ 0
+
 = link_mod(name str)
   ? mod_seen(name) == 1
     ^ 0
@@ -3780,10 +3873,16 @@
     $ g_sigbuf = mem.alloc(65536)
   @ n int = fs.read(path, g_sigbuf, 65536)
   ? n <= 0
+    # 后端胶水（sys）在 rt/<os>/ 里，不在 rt/common
+    $ path = str.cat3(g_rt_sys, "/", str.cat3(name, ".ling", ""))
+    $ n = fs.read(path, g_sigbuf, 65536)
+  ? n <= 0
     # 找不到文件：只当「没有签名」，不报错（--mod 阶段允许缺）
     ^ 0
   @ src str = str.from_bytes(g_sigbuf, n)
   ! scan_sig(name, src)
+  # 先把依赖都链接掉：库里的结构体必须在编译本模块函数体之前就登记好
+  ! link_imports_of(src)
   @ savemod str = g_curmod
   @ savemodh int = g_curmodh
   $ g_curmod = name
@@ -3903,6 +4002,7 @@
   $ g_call_pos = list.new(16)
   $ g_call_fn = list.new(16)
   $ g_call_nh = list.new(16)
+  $ g_call_ln = list.new(16)
   $ g_vhash = list.new(16)
   $ g_vslot = list.new(16)
   $ g_vtype = list.new(16)
@@ -3966,6 +4066,7 @@
   ! list.push(g_call_pos, entry_call)
   ! list.push(g_call_fn, 0)          # 先占位，解析完再把目标改成真正的 main
   ! list.push(g_call_nh, 0)          # 入口桩：名字哈希留 0
+  ! list.push(g_call_ln, 0)
 
   @ nfn int = 0
   ? g_classic == 1
@@ -4049,6 +4150,10 @@
     \ a == "--rt"
       ? i + 1 < args.user_count()
         $ g_rt_dir = args.get(i + 1)
+        $ i = i + 1
+    \ a == "--rtsys"
+      ? i + 1 < args.user_count()
+        $ g_rt_sys = args.get(i + 1)
         $ i = i + 1
     \ path == "" and !(a.len > 0 and a.data[0] == 45)
       $ path = a
