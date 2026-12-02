@@ -941,6 +941,10 @@
     ? c == 35
       ~ lx_peek(l) != 0 and lx_peek(l) != 10
         $ l.pos = l.pos + 1
+    \ c == 47 and lx_at(l, 1) == 47
+      # `//` line comment (rt backend sys.ling uses it)
+      ~ lx_peek(l) != 0 and lx_peek(l) != 10
+        $ l.pos = l.pos + 1
     \ c == 10
       $ l.line = l.line + 1
       $ l.col = 0
@@ -1556,7 +1560,7 @@
   ! emit(0x94000000)
   ! list.push(g_call_pos, p)
   ! list.push(g_call_fn, fi)
-  ! list.push(g_call_nh, str.hash(name))
+  ! list.push(g_call_nh, str.hash(qual(name)))
   ! list.push(g_call_ln, l.line)
   ^ 0
 
@@ -3345,20 +3349,24 @@
       $ g_etype = 1
       ^ 0
     ? name == "sys_raw" and at_sym(l, 40)
-      # sys_raw(nr, a, b, c)：x8 = nr，x0..x2 = 参数，svc #0
+      # sys_raw(nr, a, b, c, d, e)：x8 = nr，x0..x4 = 参数
       ! lx_next(l)
       @ sn int = cs_args(l)
-      ? sn > 4
-        ! fail("sys_raw 最多 3 个参数")
+      ? sn > 6
+        ! fail("sys_raw 最多 5 个参数")
         ^ 1
       ! place_args(sn)
-      ! emit(0xAA0003E8)              # mov x8, x0（调用号）
+      ! emit(0xAA0003E8)              # mov x8, x0
       ? sn >= 2
         ! emit(0xAA0103E0)            # mov x0, x1
       ? sn >= 3
         ! emit(0xAA0203E1)            # mov x1, x2
       ? sn >= 4
         ! emit(0xAA0303E2)            # mov x2, x3
+      ? sn >= 5
+        ! emit(0xAA0403E3)            # mov x3, x4
+      ? sn >= 6
+        ! emit(0xAA0503E4)            # mov x4, x5
       ! emit(enc_svc(0))
       $ g_etype = 1
       ^ 0
@@ -3469,11 +3477,21 @@
     ! fail("实参超过 8 个（寄存器不够）")
     ^ 1
   ! place_args(n)
+  ? fi < 0 and (var_slot(name) >= 0 or glob_lookup(name) >= 0)
+    # 间接调用：变量里存的是函数指针（rt 的 defer 用 thunk(fp)）
+    ? var_slot(name) >= 0
+      ! ldr_slot(9, var_slot(name))
+    \
+      ! enc_imm64(9, glob_lookup(name))
+      ! emit(0xF9400129)             # ldr x9, [x9]
+    ! emit(0xD63F0120)               # blr x9
+    $ g_etype = 0
+    ^ 0
   @ p int = pc()
   ! emit(0x94000000)
   ! list.push(g_call_pos, p)
   ! list.push(g_call_fn, fi)
-  ! list.push(g_call_nh, str.hash(name))
+  ! list.push(g_call_nh, str.hash(qual(name)))
   ! list.push(g_call_ln, l.line)
   ? fi < 0
     $ g_unsup = g_unsup + 1
@@ -3897,6 +3915,9 @@
 # 限定名：模块里的函数/全局登记成 `模块.名字`；主文件不修饰
 = qual(name str) str
   ? g_curmodh == 0
+    ^ name
+  # 已经带点的名字（io.print、str.make）别再套一层模块前缀
+  ? cstr_dot(name) > 0
     ^ name
   ^ str.cat3(g_curmod, ".", name)
 
