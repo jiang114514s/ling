@@ -27,6 +27,12 @@
   这个坑是被「用解释器真跑 darwin 产物」当场顶出来的，静态看代码看不出来。
 - **`lingc` 增加 `LING_QUIET`**：由 `ling.exe` 设置，编译器的统计行不再糊在用户程序输出前面；
   直接跑 `lingc` 时行为不变。
+- **发布到两个镜像**：GitHub <https://github.com/jiang114514s/ling>（主）与
+  GitCode <https://gitcode.com/jiang114/ling>，两边是同一棵树（tree sha 一致），
+  发布用 `tools/push_github_api.py`（GitHub git-data API）和 `tools/push_gitcode.py`
+  （手写 git 智能 HTTP）—— 因为这台发布机上没有 git 可执行文件。
+  GitHub Releases 挂着 Windows 免装包 `ling-1.7.0-win64.zip`（274803 字节，
+  sha256 `81752752900a0cc29de2a553652195ff162861f7fee0ee8ebdc57cebb2835f17`）。
 - 实测（Windows x86-64，无 ARM 硬件、无 qemu）：
   - `ling test` → **SELFTEST: OK=22 FAIL=0**（22 个已知答案语料逐字一致）
   - 同一份 `examples/hello.ling`：`-t linux` / `-t freebsd` / `-t darwin` / `-t wrenos`
