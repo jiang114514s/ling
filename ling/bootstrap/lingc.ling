@@ -83,6 +83,7 @@
 @ g_gstr_pos *list.List         # 全局初值是字符串：这条全局在数据段里的地址
 @ g_gstr_off *list.List         # 该字符串在 rodata 尾部里的偏移（地址到 link 才定）
 @ g_fnret *list.List            # 函数返回：类型码
+@ g_fnret_sd *list.List         # 函数返回是指针时，指向的结构体名哈希
 @ g_classic int = 0             # 这份源码是经典形式（import + 花括号）
 @ g_mod int = 0                 # --mod：只编译一个模块（没有 main 也出产物）
 @ g_unsup int = 0               # 还没接的库函数/内建被调用了几次（--mod 下只计数）
@@ -90,6 +91,12 @@
 @ g_cline int = 0               # 最近一次读到的源码行（报错定位用）
 @ g_scan *Lx = null             # 前瞻/预扫描用的临时词法器（避免每条语句都新分配）
 @ g_imp_name *list.List         # 经典形式的 import 模块名（链接用）
+@ g_rt_dir str = "rt/common"    # rt 模块目录（--rt 覆盖）：读 import 的签名要用
+@ g_ext_name *list.List         # 已读到的库函数：限定名哈希（"str.slice"）
+@ g_ext_args *list.List         # 参数个数（-1 = 不知道）
+@ g_ext_ret *list.List          # 返回类型码
+@ g_ext_sd *list.List           # 返回的是指针时，指向的结构体名哈希
+@ g_sigbuf *byte = null         # 读模块源码用的缓冲（一次分配，反复用）
 
 # ══ AArch64 指令编码 ══════════════════════════════════════════════════
 
@@ -1730,7 +1737,7 @@
         ^ 1
       $ off = st_lookup(base_type, str.hash(fname2))
       ? off < 0
-        ! fail(str.cat3("这个结构体里没有字段 '", fname2, "'"))
+        ! fail(str.cat3(str.cat3(str.cat3("第 ", str.num(l.line), " 行：这个结构体里没有字段 '"), fname2, "'"), "", ""))
         ^ 1
       $ fcode = st_code(base_type, str.hash(fname2))
     ! lx_next(l)
@@ -1954,6 +1961,9 @@
     ! lx_next(l)
   ! parse_type_ref(l)
   @ rcode int = cs_code()
+  @ ret_sd int = 0
+  ? rcode == 8 or rcode == 9 or rcode == 4 or rcode == 5
+    $ ret_sd = str.hash(g_tyname)
 
   # 先登记入口（前向调用也能回填），再生成。
   # 预扫描已经登记过同名函数 → 就地填地址，别重复登记（否则 fn_index 查到的是
@@ -1962,6 +1972,7 @@
   ? proidx >= 0
     ! list.set(g_fnnargs, proidx, nargs)
     ! list.set(g_fnret, proidx, rcode)
+    ! list.set(g_fnret_sd, proidx, ret_sd)
     ! list.set(g_fnaddr, proidx, pc())
   \
     ! list.push(g_fnhash, str.hash(fname))
@@ -2257,6 +2268,17 @@
     ^ 4
   ? at_sym(sc, 47) and lx_at(sc, 0) == 61
     ^ 5
+  ? at_sym(sc, 94) and lx_at(sc, 0) == 61
+    ^ 6
+  ? at_sym(sc, 124) and lx_at(sc, 0) == 61
+    ^ 7
+  ? at_sym(sc, 38) and lx_at(sc, 0) == 61
+    ^ 8
+  # 三字符的 <<= >>=：第二个字符还是同一个符号、第三个是等号
+  ? at_sym(sc, 60) and lx_at(sc, 0) == 60 and lx_at(sc, 1) == 61
+    ^ 9
+  ? at_sym(sc, 62) and lx_at(sc, 0) == 62 and lx_at(sc, 1) == 61
+    ^ 10
   ^ 0
 
 # 读一个类型。数组（[N]T / []T）按指针看待 —— 本编译器的值模型就是 64 位字。
@@ -2467,14 +2489,18 @@
     ! lx_next(l)
     ! cs_type(l)
     $ tname = g_tyname
-    $ code = type_code_of(tname, g_tystar)
+    $ code = cs_code()
   @ slot int = new_slot_htc(str.hash(name), str.hash(tname), code)
+  @ vidx int = list.len(g_vcode) - 1
+  @ inft int = 0
+  ? code == 0 and tname == ""
+    $ inft = 1
   ? at_sym(l, 61) and lx_at(l, 0) != 61
     ! lx_next(l)
     ! cs_expr(l)
     ! store_slot(slot)
-    ! infer_slot(slot)
-    ! infer_slot(slot)
+    ? inft == 1
+      ! infer_slot(vidx)
   ^ 0
 
 # ── 表达式语句：赋值（lvalue 形）或单纯求值 ──────────────────────────
@@ -2508,7 +2534,7 @@
     ? at_sym(l, 46) and l.kind != 0
       ! lx_next(l)
       ? !(l.kind == 2)
-        ! fail("'.' 后面要跟字段名")
+        ! fail(str.cat3(str.cat3("第 ", str.num(l.line), " 行：'.' 后面要跟字段名，看到 '"), l.name, "'"))
         ^ 1
       @ fname2 str = l.name
       @ bcode2 int = var_code(name)
@@ -2531,7 +2557,7 @@
           ^ 1
         $ off = st_lookup(bt, str.hash(fname2))
         ? off < 0
-          ! fail(str.cat3("这个结构体里没有字段 '", fname2, "'"))
+          ! fail(str.cat3(str.cat3(str.cat3("第 ", str.num(l.line), " 行：这个结构体里没有字段 '"), fname2, "'"), "", ""))
           ^ 1
         $ fcode = st_code(bt, str.hash(fname2))
         $ has_field = 1
@@ -2588,13 +2614,14 @@
     ^ 0
 
   # 复合赋值：先读旧值（x1 还指着地址），再算右值，最后按 op 合并写回。
-  ! emit(enc_mov_x0_x1())
-  ! tmp_push()
-  ! emit(enc_ldr_x1())               # x0 = *(x1) 旧值
-  ! emit(enc_mov_x0_x1())
-  ! tmp_push()
-  ! lx_next(l)                       # 吃掉 '+' '-' '*' '/'
-  ! lx_next(l)                       # 吃掉 '='
+  ! emit(enc_mov_x0_x1())             # x0 = 目标地址（x1 里就是它）
+  ! tmp_push()                        # 地址先存着
+  ! emit(enc_ldr_x1())                # x0 = 旧值（x1 仍是地址）
+  ! tmp_push()                        # 压旧值：binary_ready 会把它取回 x0
+  ! lx_next(l)                        # 越过运算符第一个字符
+  ~ !at_sym(l, 61)
+    ! lx_next(l)                      # <<= >>= 还有第二个符号
+  ! lx_next(l)                        # 吃掉 '='
   ! cs_expr(l)
   ! binary_ready()                   # x0 = 旧值，x1 = 右值
   ? op == 2
@@ -2605,6 +2632,16 @@
     ! emit(enc_mul_x0_x1_x0())
   ? op == 5
     ! emit(enc_sdiv_x0_x1_x0())
+  ? op == 6
+    ! emit(enc_eor())
+  ? op == 7
+    ! emit(enc_orr())
+  ? op == 8
+    ! emit(enc_and())
+  ? op == 9
+    ! emit(enc_lslv())
+  ? op == 10
+    ! emit(enc_asrv())
   ! tmp_pop(1)                       # x1 = 地址
   ? esz == 1
     ! emit(enc_strb_x1())
@@ -2655,6 +2692,7 @@
           ! list.push(g_fnhash, str.hash(fname))
           ! list.push(g_fnnargs, n)
           ! list.push(g_fnret, 0)
+          ! list.push(g_fnret_sd, 0)
           ! list.push(g_fnaddr, 0 - 1)
     ! lx_next(l)
   ^ 0
@@ -2910,10 +2948,10 @@
 = cs_postfix(l *Lx)
   ! cs_atom(l)
   ~ true
-    ? at_sym(l, 46) and l.kind != 0
+    ? at_sym(l, 46) and l.kind != 0 and lx_at(l, 0) != 46
       ! lx_next(l)
       ? !(l.kind == 2)
-        ! fail("'.' 后面要跟字段名")
+        ! fail(str.cat3(str.cat3("第 ", str.num(l.line), " 行：'.' 后面要跟字段名，看到 '"), l.name, "'"))
         ^ 1
       @ fname int = str.hash(l.name)
       @ fraw str = l.name
@@ -3115,6 +3153,22 @@
       ! enc_imm64(0, sz)
       $ g_etype = 1
       ^ 0
+    ? name == "alloc" and at_sym(l, 40)
+      # `alloc(T)`：宿主是「按 T 的大小分配并清零」。这里先只把类型信息记下来
+      # （--mod 阶段产物不跑，字段偏移才是编译期要的），等 mem.alloc 链接进来再做真分配。
+      ! lx_next(l)
+      ! cs_type(l)
+      @ ac int = cs_code()
+      @ asd int = str.hash(g_tyname)
+      ? !at_sym(l, 41)
+        ! fail("alloc 的括号没闭合")
+        ^ 1
+      ! lx_next(l)
+      ! enc_imm64(0, 0)
+      $ g_unsup = g_unsup + 1
+      $ g_etype = ac
+      $ g_esd = asd
+      ^ 0
     ? name == "assert" and at_sym(l, 40)
       ! lx_next(l)
       ! cs_expr(l)
@@ -3215,7 +3269,9 @@
     @ q0 int = s0
     ~ q0 < l.src.len and cast(int, l.src.data[q0]) != 34
       $ q0 = q0 + 1
-    ! list.push(g_imp_name, str.hash(str.slice(l.src, s0, q0)))
+    @ imn str = str.slice(l.src, s0, q0)
+    ! list.push(g_imp_name, str.hash(imn))
+    ! scan_mod(imn)
     $ l.pos = q0 + 1
     $ l.pend = q0 + 1
     ! lx_next(l)
@@ -3341,16 +3397,20 @@
     ^ 1
   ! lx_next(l)
   @ rcode int = 0
+  @ ret_sd int = 0
   ? at_sym(l, 45) and l.kind != 0 and lx_at(l, 0) == 62
     ! lx_next(l)
     ! lx_next(l)
     ! cs_type(l)
     $ rcode = cs_code()
+    ? rcode == 8 or rcode == 9 or rcode == 4 or rcode == 5
+      $ ret_sd = str.hash(g_tyname)
 
   @ proidx int = fn_index(fname)
   ? proidx >= 0
     ! list.set(g_fnnargs, proidx, nargs)
     ! list.set(g_fnret, proidx, rcode)
+    ! list.set(g_fnret_sd, proidx, ret_sd)
     ! list.set(g_fnaddr, proidx, pc())
   \
     ! list.push(g_fnhash, fh2)
@@ -3406,6 +3466,112 @@
       ^ 1
   ^ 0
 
+# ── 库签名扫描（模块链接的第一步）────────────────────────────────────
+#
+# 为什么需要：`list.ling` 里 `var l = get()` 之后 `l.d[i]` 要知道 `d` 的偏移，
+# 而 `get()` 是**别的模块**里的函数。没有签名表，值的类型就丢了，
+# 于是报「这个结构体里没有字段 'd'」。实测这一条挡住 9 个 rt 模块。
+#
+# 现在只读「名字 + 参数个数 + 返回类型」，不读函数体 —— 函数体是模块链接那一轮的事。
+
+= ext_add(qname str, nar int, rc int, rsd int)
+  @ h int = str.hash(qname)
+  @ i int = 0
+  ~ i < list.len(g_ext_name)
+    ? list.get(g_ext_name, i) == h
+      ! list.set(g_ext_args, i, nar)
+      ! list.set(g_ext_ret, i, rc)
+      ! list.set(g_ext_sd, i, rsd)
+      ^ 0
+    $ i = i + 1
+  ! list.push(g_ext_name, h)
+  ! list.push(g_ext_args, nar)
+  ! list.push(g_ext_ret, rc)
+  ! list.push(g_ext_sd, rsd)
+  ^ 0
+
+= ext_find(qname str) int
+  @ h int = str.hash(qname)
+  @ i int = 0
+  ~ i < list.len(g_ext_name)
+    ? list.get(g_ext_name, i) == h
+      ^ i
+    $ i = i + 1
+  ^ 0 - 1
+
+# 一次调用的「类型回填」：命中签名表就把结果类型记进 g_etype/g_esd
+# 找字符串里第一个 '.' 的位置（-1 = 没有）。库里的 str 没有 find，自己扫。
+= cstr_dot(s str) int
+  @ i int = 0
+  ~ i < s.len
+    ? cast(int, s.data[i]) == 46
+      ^ i
+    $ i = i + 1
+  ^ 0 - 1
+
+= ext_apply(qname str)
+  @ i int = ext_find(qname)
+  ? i < 0
+    # 没命中：按限定名的模块前缀现读一次签名表。宿主对 sys/mem/str/io 是
+    # 「自动补载」的，rt 里也确实有人不写 import 就用（bytes.ling 用 str.make
+    # 却只 import "mem"）。这里等价处理。
+    @ dot int = cstr_dot(qname)
+    ? dot > 0
+      ! scan_mod(str.slice(qname, 0, dot))
+      $ i = ext_find(qname)
+  ? i < 0
+    ^ 0
+  $ g_etype = list.get(g_ext_ret, i)
+  $ g_esd = list.get(g_ext_sd, i)
+  ^ 0
+
+# 扫一个模块源码里的 `fn 名字(参数…) -> 类型` 声明
+= scan_sig(modname str, src str)
+  @ l *Lx = g_scan
+  ! lx_reset(l, src)
+  ! lx_next(l)
+  ~ l.kind != 0 and g_err == 0
+    ? cs_kw(l, "fn")
+      ! lx_next(l)
+      ? l.kind == 2
+        @ fname str = l.name
+        ! lx_next(l)
+        @ nar int = 0
+        ? at_sym(l, 40)
+          ! lx_next(l)
+          @ d2 int = 0
+          ~ l.kind != 0 and d2 >= 0
+            ? at_sym(l, 40)
+              $ d2 = d2 + 1
+            ? at_sym(l, 41)
+              $ d2 = d2 - 1
+            ? at_sym(l, 58) and d2 == 0
+              $ nar = nar + 1
+            ! lx_next(l)
+        @ rc int = 0
+        @ rsd int = 0
+        ? at_sym(l, 45) and l.kind != 0 and lx_at(l, 0) == 62
+          ! lx_next(l)
+          ! lx_next(l)
+          ! cs_type(l)
+          $ rc = cs_code()
+          ? rc == 8 or rc == 9 or rc == 4 or rc == 5
+            $ rsd = str.hash(g_tyname)
+        ! ext_add(str.cat3(modname, ".", fname), nar, rc, rsd)
+    ! lx_next(l)
+  ^ 0
+
+# 读一个模块文件并扫签名。找不到文件就静默跳过（--mod 阶段允许缺）
+= scan_mod(modname str)
+  @ path str = str.cat3(g_rt_dir, "/", str.cat3(modname, ".ling", ""))
+  ? g_sigbuf == null
+    $ g_sigbuf = mem.alloc(65536)
+  @ n int = fs.read(path, g_sigbuf, 65536)
+  ? n <= 0
+    ^ 0
+  ! scan_sig(modname, str.from_bytes(g_sigbuf, n))
+  ^ 0
+
 # 方言判据：第一个 token 是经典形式的关键字就当经典形式。
 # 宿主用的是「行首有没有 ^ $ \ @」（lingc.c:1541），这里更简单：
 # 引线形式的文件一定以标记开头，经典形式的文件一定以关键字开头。
@@ -3447,6 +3613,7 @@
           ! list.push(g_fnhash, str.hash(fname3))
           ! list.push(g_fnnargs, n3)
           ! list.push(g_fnret, 0)
+          ! list.push(g_fnret_sd, 0)
           ! list.push(g_fnaddr, 0 - 1)
     ! lx_next(l)
   ^ 0
@@ -3474,6 +3641,7 @@
   $ g_gstr_pos = list.new(8)
   $ g_gstr_off = list.new(8)
   $ g_fnret = list.new(8)
+  $ g_fnret_sd = list.new(8)
   $ g_stname = list.new(32)
   $ g_globhash = list.new(32)
   $ g_globaddr = list.new(32)
@@ -3497,6 +3665,10 @@
   # 分配晚了就是往 null 上写字段（实测整条编译链变成死循环）。
   $ g_scan = lx_new("")
   $ g_imp_name = list.new(8)
+  $ g_ext_name = list.new(16)
+  $ g_ext_args = list.new(16)
+  $ g_ext_ret = list.new(16)
+  $ g_ext_sd = list.new(16)
   $ g_unsup = 0
   $ g_classic = is_classic(src)
 
@@ -3593,13 +3765,20 @@
     @ a str = args.get(i)
     ? a == "--mod"
       $ g_mod = 1
-    \ path == ""
+    \ a == "--rt"
+      ? i + 1 < args.user_count()
+        $ g_rt_dir = args.get(i + 1)
+        $ i = i + 1
+    \ path == "" and !(a.len > 0 and a.data[0] == 45)
       $ path = a
+    \ a.len > 0 and a.data[0] == 45
+      ! io.println(str.cat3("未知选项：", a, ""))
+      ^ 2
     \
       $ out = a
     $ i = i + 1
   ? path == ""
-    ! io.println("用法：lingc [--mod] <源文件.ling> [输出文件]")
+    ! io.println("用法：lingc [--mod] [--rt 目录] <源文件.ling> [输出文件]")
     ^ 2
   @ buf *byte = mem.alloc(SRC_MAX)
   @ n int = fs.read(path, buf, SRC_MAX)

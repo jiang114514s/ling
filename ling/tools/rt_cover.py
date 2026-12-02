@@ -63,7 +63,7 @@ def main():
         for m in mods:
             src = os.path.join(RT, m + ".ling")
             prod = os.path.join(work, m + ".elf")
-            r = subprocess.run([LING, "x", boot3, "--mod", src, prod], capture_output=True)
+            r = subprocess.run([LING, "x", boot3, "--mod", "--rt", RT, src, prod], capture_output=True)
             if os.path.exists(prod):
                 ok.append(m)
                 os.remove(prod)
