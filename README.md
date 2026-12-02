@@ -44,7 +44,7 @@ IDE/ide.py        一个网页版迷你 IDE（http.server + 内嵌 HTML）
 
 免装包解压即用，里面是 `ling.exe`（自带 AArch64 解释器，x86-64 Windows 上直接跑
 `.ling` 产物）、`lingc.exe`（编译器）、`rt/`、`tests/`、`上手/` 和文档；
-sha256 = `81752752900a0cc29de2a553652195ff162861f7fee0ee8ebdc57cebb2835f17`（274803 字节）。
+sha256 = `704fc6e10ffc8cbba7e31fff315431662b752bcf81c63b96d833cd28493548a8`（279033 字节）。
 和 Python 的用法一样：写好 `x.ling`，`ling run x.ling` 就跑，`ling build x.ling` 出可执行文件。
 
 ## 支持的目标

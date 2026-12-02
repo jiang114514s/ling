@@ -20,7 +20,7 @@ Windows x64 直接下 zip 解压就用，里面 `bin/ling.exe` 自带 AArch64 �
 写一个 `x.ling` 然后 `ling run x.ling` —— 和 Python 的用法一样：
 
 - `https://github.com/jiang114514s/ling/releases/download/v1.7.0/ling-1.7.0-win64.zip`
-  （sha256 `81752752900a0cc29de2a553652195ff162861f7fee0ee8ebdc57cebb2835f17`，274803 字节）
+  （sha256 `704fc6e10ffc8cbba7e31fff315431662b752bcf81c63b96d833cd28493548a8`，279033 字节）
 
 源码仓库：GitHub <https://github.com/jiang114514s/ling> ·
 GitCode <https://gitcode.com/jiang114/ling>（同一棵树，两个镜像）。
