@@ -95,13 +95,26 @@ def check(path, literals, verbose=True):
             bad += 1
             continue
         want = seg_hit["va"] + (pos - seg_hit["off"])
-        hit = [v for _, v in imms if v == want]
+        # 两种布局都要认：
+        #   无头：str 值 = 正文地址          （自举编译器 2026-12 之前的样子）
+        #   有头：str 值 = 正文地址 − 8      （宿主与本轮的布局：[0]=len(8B) 正文 NUL）
+        # 判据不能只看地址：有头时要顺手核一下头里写的长度，否则「碰巧有个
+        # movabs 指到正文前 8 字节」也会被当成通过。
+        cands = [want]
+        if pos >= 8:
+            hdr = struct.unpack_from("<Q", d, pos - 8)[0]
+            if hdr == len(raw):
+                cands.append(want - 8)
+        hit = [v for _, v in imms if v in cands]
         if hit:
-            print("OK   字面量 %r 在文件 %d（VA 0x%x），产物里有 movabs 指向它" % (lit, pos, want))
+            layout = "len 头 + 正文" if hit[0] != want else "无头"
+            print("OK   字面量 %r 在文件 %d（VA 0x%x，%s），产物里有 movabs 指向它"
+                  % (lit, pos, hit[0], layout))
         else:
             near = [v for _, v in imms if abs(v - want) < 0x10000]
-            print("FAIL 字面量 %r 应在 VA 0x%x，但 movabs 里没有这个值%s"
-                  % (lit, want, ("（最近的：%s）" % ", ".join("0x%x" % v for v in near[:3])) if near else ""))
+            print("FAIL 字面量 %r 应在 VA 0x%x（或 len 头 %d），但 movabs 里没有这个值%s"
+                  % (lit, want, want - 8,
+                     ("（最近的：%s）" % ", ".join("0x%x" % v for v in near[:3])) if near else ""))
             bad += 1
     return 1 if bad else 0
 

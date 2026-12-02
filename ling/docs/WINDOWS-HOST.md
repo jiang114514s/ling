@@ -6,10 +6,29 @@
 一句话结论：
 
 ```
-Windows/x86-64 能「编」，不能「当场跑产物」。
-编出来的东西可以在本机做容器级校验、文档块门禁、契约校验；
-要真跑，把产物丢到 AArch64 Linux/Android，或 qemu-aarch64。
+Windows/x86-64 能「编」，也能「当场跑产物」——
+ling.exe 内嵌了一个 AArch64 解释器（src/a64vm.c），`ling x 产物` 直接执行
+ELF64 / Mach-O64 / PE-ARM64，退出码就是程序的退出码。
+（PE 目标的**退出**这一步还没接：见 §9 的已知缺口。）
 ```
+
+---
+
+## 0. 在本机跑产物：`ling x`
+
+```powershell
+ling run  a.ling                 # 编 + 立刻跑（编译器 lingc + 解释器都在同一个进程里）
+ling build a.ling -o a.elf       # 只编
+ling x a.elf                     # 跑一个**已经存在的**产物（ELF/Mach-O/PE）
+ling x a.elf hello 世界           # 往后都是程序自己的参数（argv[0] = 产物路径）
+ling x -t freebsd a.elf          # ELF 的 syscall 号表按目标选；Mach-O/PE 由加载器定
+```
+
+为什么要这条命令：自举（`bootstrap/lingc.ling`）要反复运行「别人编出来的 ELF」，
+用 Python 版解释器（`tools/a64run.py`）跑 80 KB 代码的程序要十几秒，`ling x` 是毫秒级。
+
+`ling x` 与 `tools/a64run.py`、`build\a64vm.exe` 三者对同一产物**逐字节一致**：
+同一份源码用它编出来的产物 sha256 相同（`tools/bootstrap_diff.py --runner` 可交叉验）。
 
 ---
 

@@ -3,6 +3,44 @@
 翎 (Ling) 的版本记录。格式取 Keep a Changelog 的形，版本号按语义化版本：
 **主版本.次版本.修订号** —— 语言语义不兼容才动主版本，加能力动次版本，修 bug 动修订号。
 
+## 未发布 · 自举推进：自举编译器从「第 26 行」走到「第 472 行」，`ling x` 能在本机跑产物
+
+这一轮只做一件事：**让 `bootstrap/lingc.ling`（用翎写的编译器）离「能编译自己」更近**，
+顺带把「在本机跑别人编出来的产物」这条工具链补齐。每条结论都有双编译器差分或产物字节支撑。
+
+- **`ling.exe` 新增 `ling x <产物>`**：直接执行已有的 ELF64 / Mach-O64 / PE-ARM64，
+  退出码即程序退出码，`--` 之后是程序参数。ELF 的 syscall 号表可用 `-t` 指定
+  （freebsd / wrenos 与 linux 不同）。实测：`-t linux` / `-t darwin` / `-t freebsd` /
+  `-t wrenos` 四种产物都跑出预期退出码 42，参数传递与 `ling run` 一致。
+  **PE 目标没通**：`lingc` 给 PE 发的退出是 `x8=0; svc #0`，而 `a64vm` 的 SVC 分派没有
+  `ABI_WIN` 分支（落到 linux 号表 → 报「不支持的系统调用 0」→ 退出 201）。
+  这是 `a64vm.c` / `lingc.c` 里既有的缺口，不是 `ling x` 引入的（用独立的 `build\a64vm.exe`
+  跑同一个 PE，行为逐字相同）。
+- **自举编译器补齐 10 项语言特性**（全部用「宿主 vs 自举，两个产物都真跑、逐条比退出码」验过）：
+  十六进制字面量、位运算 `| & ^ << >>`、`cast(T,e)` / `sizeof(T)`、下标读（`*byte` 走 ldrb，
+  其余 8 字节）、`* x in a..b` 遍历、带点的类型名（`*bytes.Buf`）、`str` 的 `.len/.data`
+  伪字段、字符串字面量的 **len 头**（`[0]=len(8B) 正文 NUL`，以前只写正文，`.len` 读到的是
+  正文前 8 字节）、全局字符串常量初值、**前向调用**（预扫描 `scan_fns` 先登记函数名与参数个数，
+  否则 `list.get(g_fnaddr, -1)` 会断言失败）。
+- **修掉一个把整条表达式解析带偏的坑**：表达式不判行边界，上一行的运算符层会把下一行行首的
+  `*`（遍历标记）当成乘号吃掉。现在要求运算符 `tokbol == 0`。实测症状是「`'k' 没有声明过`」，
+  而行号指向下一行 —— 方向完全错。见 `bootstrap/README.md` 第 18 条。
+- **新增 `tools/bootstrap_diff.py`**：Windows 上的自举差分裁判。宿主 `lingc` 先编出 boot3，
+  再让 boot3 与宿主各编一批用例、两个产物**都真跑**、退出码必须一致；运行器自动探测
+  `ling x` / `a64vm.exe` / `a64run.py` 三种，已知缺口单列 KNOWN-FAIL。
+  当前 `BOOTDIFF=PASS 15/16 (known-fail 1)`（唯一 known-fail 需要模块链接）。
+- **新增 `bootstrap/RT-NEEDS.md`**：把「自举要能用 rt 库」这件事量化了 —— `rt/common` 28 个模块
+  3115 行 359 个函数、49 条 import 边无环、`lingc.ling` 直接用 7 个模块 24 对函数、
+  最小闭包 9 个模块 150 个声明。**关键结论：`rt/**` 全是经典形式（`import "x"` + 花括号），
+  一行引线形式都没有**，而自举编译器只有引线解析器 —— 模块链接之前先得有第二个前端。
+- **`scripts/build_win.ps1` 在这台机器上原本 BUILD=FAIL**：它用 `Set-Content -Encoding UTF8`
+  生成 `build/_ver.c`，Windows PowerShell 5.1 会写 BOM，tcc 把 BOM 当非法字节，报
+  `stddef.h:4: error: ';' expected (got "typedef")`。改成 `[IO.File]::WriteAllText(..., UTF8Encoding($false))`
+  后 `BUILD=PASS`。
+- **`tools/strlit_check.py` 认两种字符串布局**：有 len 头时 str 值 = 正文地址 − 8，
+  并顺手核对头里的长度，避免「碰巧有个 movabs」被当成通过。
+- 门禁：`check_win.ps1` 十道全跑 → `CHECK=PASS 编译 175 个产物 · 容器校验 175 · 文档块 0 失败 · 契约 5 平台全绿`。
+
 ## 未发布 · 能装、能跑、能打包：`ling` 入口 + 多目标解释执行 + Windows 发行包
 
 这一版把「.ling 源码 → 机器码 → 跑起来」从「要一台 aarch64 机器」变成「解压就能用」。

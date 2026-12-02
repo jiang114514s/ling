@@ -24,7 +24,7 @@ import time
 import urllib.request
 import zlib
 
-EXCLUDE_DIRS = {".backup", "build", "out_win", "__pycache__", ".git", ".harness", "dist"}
+EXCLUDE_DIRS = {".backup", "build", "out_win", "__pycache__", ".git", ".harness", "dist", "tmp"}
 
 
 def walk(root):

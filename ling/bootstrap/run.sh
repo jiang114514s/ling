@@ -315,6 +315,44 @@ else
     fail=$((fail+1))
 fi
 
+# 下面三条是 Windows 侧的差分回归（tools/bootstrap_diff.py）先跑出来的：
+# 原来 26 条里没有对应项，补齐。
+#
+# 比较当返回值，且函数返回 int（不是 bool）——README 第 16 条那个 bug
+# （`^ x > 0` 里的 `> 0` 被当成下一条语句）就藏在 bool 返回类型之外。
+c cmpret '= side(x int) int
+  ^ x > 0
+
+= main() int
+  @ r int = 0
+  ? side(3) == 1
+    $ r = r + 10
+  ? side(-3) == 0
+    $ r = r + 20
+  ^ r
+'
+# 顶层全局变量（常量初值）：自举编译器第四步剩下的缺口之一，
+# README 的缺口表里写着「卡在这」，但一条回归都没钉过。
+c globals '@ GA int = 7
+@ GB int = 5
+
+= helper(n int) int
+  ^ n * GA + GB
+
+= main() int
+  ^ helper(3) % 200
+'
+# 多参数：call 只测了 2 个参数；3 个、4 个（上限）以及实参求值顺序没测过。
+c args4 '= mix3(a int, b int, c int) int
+  ^ a * 100 + b * 10 + c
+
+= mix4(a int, b int, c int, d int) int
+  ^ a - b + c * d
+
+= main() int
+  ^ mix3(1, 2, 3) % 200 + mix4(9, 4, 3, 2)
+'
+
 echo "[3/3] 产物必须是合法 AArch64 ELF"
 if python3 "$R/tools/bin_check.py" "$W/lit42.boot" elf > /dev/null 2>&1; then
     echo "PASS 容器结构（ELF64/AArch64）"

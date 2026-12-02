@@ -71,7 +71,7 @@ function Try-Compile([string]$src, [string]$target, [string]$tag) {
 
 # ---------------------------------------------------------------- ① 程序全目标编译
 $allLing = Get-ChildItem -Recurse -File -Filter *.ling |
-           Where-Object { $_.FullName -notmatch '\\build\\' -and $_.FullName -notmatch '\\out_win\\' -and $_.FullName -notmatch '\\dist\\' }
+           Where-Object { $_.FullName -notmatch '\\build\\' -and $_.FullName -notmatch '\\out_win\\' -and $_.FullName -notmatch '\\dist\\' -and $_.FullName -notmatch '\\tmp\\' }
 $programs = @()
 foreach ($f in $allLing) {
     $head = Get-Content $f.FullName -TotalCount 400 -Encoding UTF8

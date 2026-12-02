@@ -5,6 +5,7 @@
  *   ling 程序.ling [参数…]   编译并运行
  *   ling run 程序.ling       同上
  *   ling build 程序.ling [-t 目标] [-o 产物]
+ *   ling x 产物 [参数…]      直接执行已有的 AArch64 产物（ELF64/Mach-O64/PE，不重编）
  *   ling targets / version / enc / test
  *
  * 实现方式：调同目录的 lingc.exe 把源码编成 AArch64 产物，然后在**本进程内**
@@ -163,6 +164,51 @@ static int cmd_run(const char *src, int argc, char **argv, const char *target) {
     return code;
 }
 
+/* 直接跑一个已有的产物：不调用 lingc、不重编，只把字节交给 a64vm 的加载器。
+   自举时（bootstrap/lingc.ling 编译自己）要反复运行「别人编出来的 ELF」，
+   走 ling run 每跑一次都要重编一遍，慢在这；这条命令只读文件一次。
+   容器由加载器按魔数认（ELF64 / Mach-O64 / PE），-t 只对 ELF 的 syscall 号表
+   起提示作用（freebsd / wrenos），Mach-O / PE 各自强制自己的 ABI。 */
+static int cmd_exec(int argc, char **argv) {
+    const char *path = NULL, *target = "linux";
+    char *progargs[128]; int npa = 0;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "-t") || !strcmp(argv[i], "--target")) {
+            if (i + 1 < argc) target = argv[++i];
+        } else if (!strncmp(argv[i], "-t=", 3)) target = argv[i] + 3;
+        else if (!strncmp(argv[i], "--target=", 9)) target = argv[i] + 9;
+        else if (!strcmp(argv[i], "--")) {
+            /* 之后全是位置参数：产物还没给就先当产物，剩下的原样给程序 */
+            for (i++; i < argc && npa < 128; i++) {
+                if (!path) path = argv[i];
+                else progargs[npa++] = argv[i];
+            }
+            break;
+        }
+        else if (!path && argv[i][0] == '-' && argv[i][1]) {
+            fprintf(stderr, "ling: 未知选项 %s（ling x 只认 -t/--target 与 --）\n", argv[i]);
+            return 2;
+        }
+        else if (!path) path = argv[i];
+        else if (npa < 128) progargs[npa++] = argv[i];
+    }
+    if (!path) { fprintf(stderr, "ling: 用法 ling x <产物文件> [程序参数...]\n"); return 2; }
+    {
+        FILE *f = fopen(path, "rb");
+        if (!f) { fprintf(stderr, "ling: 读不到产物 %s\n", path); return 1; }
+        fclose(f);
+    }
+    /* argv[0] = 产物路径，与 cmd_run 里 argv[0] = 源文件名同一个约定 */
+    char **pargv = (char **)calloc((size_t)npa + 2, sizeof(char *));
+    if (!pargv) { fprintf(stderr, "ling: 内存不足\n"); return 1; }
+    int n = 0;
+    pargv[n++] = (char *)path;
+    for (int i = 0; i < npa; i++) pargv[n++] = progargs[i];
+    int code = a64vm_run(path, n, pargv, NULL, 0, abi_of(target), 2000000000ull, 0);
+    free(pargv);
+    return code;
+}
+
 /* 自检：跑 tests/*.ling 里凡是旁边有 .expect.txt 的，逐字比 */
 static int cmd_test(void) {
     char dir[1200];
@@ -308,6 +354,7 @@ static void usage(void) {
     printf("  ling 文件.ling          编译并运行（等同 ling run）\n");
     printf("  ling run 文件.ling [-t 目标] [-- 程序参数...]\n");
     printf("  ling build 文件.ling [-t 目标] [-o 产物]\n");
+    printf("  ling x 产物 [-t 目标] [参数...]   直接执行已有产物（ELF64/Mach-O64/PE，不重编）\n");
     printf("  ling targets            列出可编目标\n");
     printf("  ling test               自检（跑已知答案语料）\n");
     printf("  ling enc                打印机器码编码表\n");
@@ -317,13 +364,21 @@ static void usage(void) {
 int main(int argc, char **argv) {
     _putenv_s("LING_QUIET", "1");
     find_layout();
+    if (argc < 2) {
+        if (!g_lingc[0]) {
+            fprintf(stderr, "ling: 找不到 lingc.exe（应与 ling.exe 同在 bin\\ 下）\n");
+            return 1;
+        }
+        return repl();
+    }
+
+    const char *c = argv[1];
+    /* x 只走内嵌解释器，一个字节都不编译 —— 没有 lingc.exe 也该能跑产物 */
+    if (!strcmp(c, "x") || !strcmp(c, "exec")) return cmd_exec(argc, argv);
     if (!g_lingc[0]) {
         fprintf(stderr, "ling: 找不到 lingc.exe（应与 ling.exe 同在 bin\\ 下）\n");
         return 1;
     }
-    if (argc < 2) return repl();
-
-    const char *c = argv[1];
     if (!strcmp(c, "-h") || !strcmp(c, "--help") || !strcmp(c, "help")) { usage(); return 0; }
     if (!strcmp(c, "-V") || !strcmp(c, "--version") || !strcmp(c, "version")) return cmd_version();
     if (!strcmp(c, "targets")) return cmd_targets();

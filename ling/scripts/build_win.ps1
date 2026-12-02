@@ -46,11 +46,16 @@ $CC = Resolve-CC $CC
 # 2) 版本号注入：不走 -D（引号在 PowerShell/cmd 里层层转义，错法是 "invalid number"，
 #    看不出根因），改成生成一行 #define 再 include 整个编译器 —— 引号只出现一次。
 $wrapper = Join-Path $Build "_ver.c"
-@"
+$verSrc = @"
 /* 由 scripts/build_win.ps1 生成，勿手改 */
 #define LING_VERSION_STR "$Ver"
 #include "../src/lingc.c"
-"@ | Set-Content -Path $wrapper -Encoding UTF8
+"@
+# 必须写成**无 BOM** 的 UTF-8：Windows PowerShell 5.1 的 `Set-Content -Encoding UTF8`
+# 会写 BOM，而 tcc 0.9.27 把 BOM 当成非法字节，报的是
+# `stddef.h:4: error: ';' expected (got "typedef")` —— 看不出根因。
+# pack_win.ps1 早先踩过同一个坑，这里用同一套写法。
+[IO.File]::WriteAllText($wrapper, $verSrc, (New-Object System.Text.UTF8Encoding($false)))
 
 # 3) 编译
 $out = Join-Path $Build "lingc.exe"

@@ -26,7 +26,7 @@ import time
 import urllib.error
 import urllib.request
 
-EXCLUDE_DIRS = {".backup", "build", "out_win", "__pycache__", ".git", ".harness", "dist"}
+EXCLUDE_DIRS = {".backup", "build", "out_win", "__pycache__", ".git", ".harness", "dist", "tmp"}
 API = "https://api.github.com"
 
 
