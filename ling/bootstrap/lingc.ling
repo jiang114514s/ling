@@ -3741,7 +3741,10 @@
       $ ret_sd = str.hash(g_tyname)
 
   @ proidx int = fn_index(fq)
-  ? proidx >= 0
+  # 只有「预扫描登记过、还没填地址」的条目才就地填；
+  # 重载（同名多定义）要新增条目，否则后一个会把前一个的
+  # 地址覆盖掉（io.println 四个重载就这样变成「最后一个赢」）。
+  ? proidx >= 0 and list.get(g_fnaddr, proidx) < 0
     ! list.set(g_fnnargs, proidx, nargs)
     ! list.set(g_fnret, proidx, rcode)
     ! list.set(g_fnret_sd, proidx, ret_sd)

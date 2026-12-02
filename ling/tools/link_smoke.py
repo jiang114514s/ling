@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """link_smoke.py — 自举编译器的「模块链接」冒烟测试。
 
-背景：`import "x"` 现在会真链接（模块体也编进产物，名字修饰成 `模块.函数`）。
-这个脚本用**自带的最小模块**（不依赖 rt 的复杂度）验证这条链路：
+三组用例，覆盖链接的不同深度：
 
-  fixture 模块 `mm.ling`：结构体 + 模块全局 + cast + 字段读
-  主程序：`import "mm"`，调 `mm.probe()` 与 `mm.f(null)`
+  1. 自带最小模块（结构体、模块全局、cast、字段读/写）
+  2. 真 rt：`import "mem"` + `mem.alloc` + 字节读写 → 退出码 42
+  3. 真 rt：`import "io"` + `io.println("...")` → 标准输出逐字比对
 
-判据：宿主编的产物与自举链编的产物，**退出码必须一致**。
+判据：自举链编出来的产物必须真的跑出期望结果（退出码 / 输出）。
 
 用法：
     python tools/link_smoke.py [--keep]
@@ -25,9 +25,11 @@ if not os.path.exists(LINGC):
     LINGC = os.path.join(ROOT, "build", "lingc")
 LING = os.path.join(ROOT, "build", "ling.exe")
 BOOT_SRC = os.path.join(ROOT, "bootstrap", "lingc.ling")
+RT_COMMON = os.path.join(ROOT, "rt", "common")
+RT_SYS = os.path.join(ROOT, "rt", "linux")
 HEAP = "4194304"
 
-MODULE = """type MBlk = struct { next: *MBlk, size: int }
+FIXTURE_MOD = """type MBlk = struct { next: *MBlk, size: int }
 var flist: *MBlk = null
 
 fn f(p: *void) -> int {
@@ -41,18 +43,52 @@ fn probe() -> int {
     if cur == null { return 3 }
     return cur.size
 }
+
+fn store(n: int) -> int {
+    var q: *MBlk = cast(*MBlk, null)
+    if q == null { return n }
+    q.size = n
+    return q.size
+}
 """
 
-MAIN = """import "mm"
+FIXTURE_MAIN = """import "mm"
 
 fn main() -> int {
-    return mm.probe() + mm.f(null)
+    return mm.probe() + mm.f(null) + mm.store(0)
+}
+"""
+
+RT_MEM = """import "mem"
+
+fn main() -> int {
+    var p: *byte = mem.alloc(8)
+    if p == null { return 1 }
+    p[0] = 42
+    return cast(int, p[0])
+}
+"""
+
+RT_IO = """import "io"
+
+fn main() -> int {
+    ! io.println("hello ling")
+    ^ 0
 }
 """
 
 
 def run(cmd):
     return subprocess.run(cmd, capture_output=True)
+
+
+def build_boot3(work):
+    out = os.path.join(work, "boot3.elf")
+    r = run([LINGC, "--heap", HEAP, "-t", "linux", "-o", out, BOOT_SRC])
+    if r.returncode != 0 or not os.path.exists(out):
+        sys.stderr.write("宿主编不过自举编译器\n" + (r.stderr + r.stdout).decode("utf-8", "replace"))
+        return None
+    return out
 
 
 def main():
@@ -62,44 +98,64 @@ def main():
 
     work = tempfile.mkdtemp(prefix="link_smoke_")
     try:
+        boot3 = build_boot3(work)
+        if not boot3:
+            return 2
         rt = os.path.join(work, "rt")
         os.makedirs(rt)
         with open(os.path.join(rt, "mm.ling"), "w", encoding="utf-8") as f:
-            f.write(MODULE)
-        src = os.path.join(work, "m.ling")
-        with open(src, "w", encoding="utf-8") as f:
-            f.write(MAIN)
+            f.write(FIXTURE_MOD)
 
-        boot3 = os.path.join(work, "boot3.elf")
-        r = run([LINGC, "--heap", HEAP, "-t", "linux", "-o", boot3, BOOT_SRC])
-        if r.returncode != 0 or not os.path.exists(boot3):
-            print("FAIL 宿主编不出自举编译器")
-            sys.stderr.write(r.stderr.decode("utf-8", "replace"))
-            return 2
+        fails = 0
 
-        # 宿主链
-        host = os.path.join(work, "host.elf")
-        r = run([LINGC, "-I", rt, "-t", "linux", "-o", host, src])
-        if r.returncode != 0:
-            print("FAIL 宿主编不过这个用例")
-            sys.stderr.write(r.stderr.decode("utf-8", "replace"))
-            return 2
-        rh = run([LING, "x", host])
-        host_code = rh.returncode
-
-        # 自举链（真链接）
-        boot = os.path.join(work, "boot.elf")
+        # 1) 自带最小模块
+        src = os.path.join(work, "m1.ling")
+        open(src, "w", encoding="utf-8").write(FIXTURE_MAIN)
+        boot = os.path.join(work, "m1.elf")
         r = run([LING, "x", boot3, "--rt", rt, src, boot])
         if not os.path.exists(boot):
-            print("FAIL 自举链编不出这个用例")
+            print("FAIL fixture: 编不出")
             sys.stderr.write((r.stderr + r.stdout).decode("utf-8", "replace"))
-            return 1
-        rb = run([LING, "x", boot])
-        boot_code = rb.returncode
+            fails += 1
+        else:
+            code = run([LING, "x", boot]).returncode
+            ok = code == 10
+            print("%s fixture     期望=10 得到=%d" % ("PASS" if ok else "FAIL", code))
+            fails += 0 if ok else 1
 
-        ok = host_code == boot_code
-        print("LINK-SMOKE=%s  宿主=%d 自举=%d" % ("PASS" if ok else "FAIL", host_code, boot_code))
-        return 0 if ok else 1
+        # 2) 真 rt：mem
+        src = os.path.join(work, "m2.ling")
+        open(src, "w", encoding="utf-8").write(RT_MEM)
+        boot = os.path.join(work, "m2.elf")
+        r = run([LING, "x", boot3, "--rt", RT_COMMON, "--rtsys", RT_SYS, src, boot])
+        if not os.path.exists(boot):
+            print("FAIL rt-mem: 编不出")
+            sys.stderr.write((r.stderr + r.stdout).decode("utf-8", "replace"))
+            fails += 1
+        else:
+            code = run([LING, "x", boot]).returncode
+            ok = code == 42
+            print("%s rt-mem      期望=42 得到=%d" % ("PASS" if ok else "FAIL", code))
+            fails += 0 if ok else 1
+
+        # 3) 真 rt：io.println（输出还要对）
+        src = os.path.join(work, "m3.ling")
+        open(src, "w", encoding="utf-8").write(RT_IO)
+        boot = os.path.join(work, "m3.elf")
+        r = run([LING, "x", boot3, "--rt", RT_COMMON, "--rtsys", RT_SYS, src, boot])
+        if not os.path.exists(boot):
+            print("FAIL rt-io: 编不出")
+            sys.stderr.write((r.stderr + r.stdout).decode("utf-8", "replace"))
+            fails += 1
+        else:
+            rr = run([LING, "x", boot])
+            out = rr.stdout.decode("utf-8", "replace")
+            ok = out.strip() == "hello ling" and rr.returncode == 0
+            print("%s rt-io       期望='hello ling' 得到=%r" % ("PASS" if ok else "FAIL", out))
+            fails += 0 if ok else 1
+
+        print("LINK-SMOKE=%s" % ("PASS" if fails == 0 else "FAIL"))
+        return 0 if fails == 0 else 1
     finally:
         if a.keep:
             print("临时目录：%s" % work)
