@@ -49,6 +49,9 @@
 @ g_call_pos *list.List        # 待回填的调用点
 @ g_call_fn *list.List         # 目标函数下标
 @ g_call_nh *list.List          # 调用点的目标名哈希（链接后重新解析用）
+@ g_call_mod *list.List         # 调用点所在模块名哈希（报错定位用）
+@ g_cnb *bytes.Buf              # 调用点的目标名（NUL 分隔，报错时打印）
+@ g_cno *list.List              # 每个名字在 g_cnb 里的起点
 @ g_call_ln *list.List          # 调用点的源码行（报错定位用）
 @ g_vhash *list.List           # 局部变量：名字哈希
 @ g_vslot *list.List           # 局部变量：槽号
@@ -508,6 +511,7 @@
         $ j = j + 1
         ~ (继续)
       \
+        ! io.println(str.cat3(str.cat3(str.cat3("MISSING [", call_name_of(j), "] line="), str.num(list.get(g_call_ln, j)), " modh="), str.num(list.get(g_call_mod, j)), ""))
         ! fail(str.cat3(str.cat3(str.cat3(str.cat3("调用了还没链接的库函数 mod=", g_curmod, " line="), str.num(list.get(g_call_ln, j)), " hash="), str.num(list.get(g_call_nh, j)), " p="), str.num(p), ""))
         ^ 1
     @ target int = list.get(g_fnaddr, fi)
@@ -1561,7 +1565,9 @@
   ! list.push(g_call_pos, p)
   ! list.push(g_call_fn, fi)
   ! list.push(g_call_nh, str.hash(qual(name)))
+  ! call_name_push(qual(name))
   ! list.push(g_call_ln, l.line)
+  ! list.push(g_call_mod, g_curmodh)
   ^ 0
 
 # ── 条件：算完留下标志位 ──────────────────────────────────────────────
@@ -2181,10 +2187,22 @@
   ! put_le(ph, vaddr, 8)
   ! put_le(ph, vaddr, 8)
   ! put_le(ph, filesz, 8)
-  ! put_le(ph, filesz + 4096, 8)   # 多给一页 .bss 余量
+  ! put_le(ph, filesz + HEAP_SIZE + 4096, 8)   # .bss 余量 + 语言堆
   ! put_le(ph, 4096, 8)
 
 = link(out_path str) int
+  # heap_base() 的 4 条 movz/movk 回填：堆紧跟在全局数据后面（8 对齐）
+  @ hva int = DATA_VA + bytes.len(g_globdata)
+  ~ hva % 8 != 0
+    $ hva = hva + 1
+  @ hi int = 0
+  ~ hi < list.len(g_heap_pos)
+    @ hp2 int = list.get(g_heap_pos, hi)
+    ! wr32(hp2, enc_movz(0, hva & 65535))
+    ! wr32(hp2 + 4, enc_movk(0, (hva >> 16) & 65535, 16))
+    ! wr32(hp2 + 8, enc_movk(0, (hva >> 32) & 65535, 32))
+    ! wr32(hp2 + 12, enc_movk(0, (hva >> 48) & 65535, 48))
+    $ hi = hi + 1
   # 全局初值是字符串的：地址 = TEXT_VA + 代码段长度 + 该串在 rodata 尾巴里的偏移
   @ gi int = 0
   ~ gi < list.len(g_gstr_pos)
@@ -3159,6 +3177,18 @@
 
 # ── 经典形式的原子与调用 ──────────────────────────────────────────────
 
+= emit_str_const(v str)
+  ! list.push(g_str_pos, pc())
+  ! list.push(g_str_off, bytes.len(g_data))
+  ! emit(enc_movz(0, 0))
+  ! emit(enc_movk(0, 0, 16))
+  ! emit(enc_movk(0, 0, 32))
+  ! emit(enc_movk(0, 0, 48))
+  ! put_le(g_data, v.len, 8)
+  ! bytes.put_str(g_data, v)
+  ! bytes.put(g_data, 0)
+  ^ 0
+
 = cs_atom(l *Lx) int
   # 字符串字面量（带 len 头，与宿主布局一致）
   ? at_sym(l, 34) and l.kind != 0
@@ -3324,6 +3354,25 @@
       $ g_etype = 8
       $ g_esd = 0
       ^ 0
+    ? name == "os_kind" and at_sym(l, 40)
+      # 宿主的内建：返回当前目标的编号（linux = 1）
+      ! lx_next(l)
+      ? !at_sym(l, 41)
+        ! fail("os_kind 的括号没闭合")
+        ^ 1
+      ! lx_next(l)
+      ! enc_imm64(0, 1)
+      $ g_etype = 1
+      ^ 0
+    ? name == "os_name" and at_sym(l, 40)
+      ! lx_next(l)
+      ? !at_sym(l, 41)
+        ! fail("os_name 的括号没闭合")
+        ^ 1
+      ! lx_next(l)
+      ! emit_str_const("linux")
+      $ g_etype = 3
+      ^ 0
     ? name == "heap_base" and at_sym(l, 40)
       # 语言堆的起点：地址要等 link 时才知道（全局数据之后），先发 4 条占位
       ! lx_next(l)
@@ -3396,7 +3445,9 @@
         ! list.push(g_call_pos, ap)
         ! list.push(g_call_fn, fn_lookup("mem.alloc"))
         ! list.push(g_call_nh, str.hash("mem.alloc"))
+        ! call_name_push("mem.alloc")
         ! list.push(g_call_ln, l.line)
+        ! list.push(g_call_mod, g_curmodh)
       $ g_etype = ac
       $ g_esd = asd
       ^ 0
@@ -3492,7 +3543,9 @@
   ! list.push(g_call_pos, p)
   ! list.push(g_call_fn, fi)
   ! list.push(g_call_nh, str.hash(qual(name)))
+  ! call_name_push(qual(name))
   ! list.push(g_call_ln, l.line)
+  ! list.push(g_call_mod, g_curmodh)
   ? fi < 0
     $ g_unsup = g_unsup + 1
   ^ 0
@@ -3831,6 +3884,22 @@
 # 还没做的：按需链接（DCE）。现在是整模块全编，量小；全库 381 个 + 自身 154 个
 # 会越过 MAXFUNCS 512，那时再按可达性裁。
 
+= call_name_of(i int) str
+  ? i < 0 or i >= list.len(g_cno)
+    ^ "?"
+  @ off int = list.get(g_cno, i)
+  @ endp int = off
+  ~ endp < bytes.len(g_cnb) and bytes.at(g_cnb, endp) != 0
+    $ endp = endp + 1
+  @ base str = str.from_bytes(g_cnb.d, bytes.len(g_cnb))
+  ^ str.slice(base, off, endp)
+
+= call_name_push(nm str)
+  ! list.push(g_cno, bytes.len(g_cnb))
+  ! bytes.put_str(g_cnb, nm)
+  ! bytes.put(g_cnb, 0)
+  ^ 0
+
 = enqueue_mod(name str)
   @ off int = bytes.len(g_pend_buf)
   ! bytes.put_str(g_pend_buf, name)
@@ -4024,6 +4093,9 @@
   $ g_call_fn = list.new(16)
   $ g_call_nh = list.new(16)
   $ g_call_ln = list.new(16)
+  $ g_call_mod = list.new(16)
+  $ g_cnb = bytes.new(256)
+  $ g_cno = list.new(16)
   $ g_vhash = list.new(16)
   $ g_vslot = list.new(16)
   $ g_vtype = list.new(16)
@@ -4088,6 +4160,8 @@
   ! list.push(g_call_fn, 0)          # 先占位，解析完再把目标改成真正的 main
   ! list.push(g_call_nh, 0)          # 入口桩：名字哈希留 0
   ! list.push(g_call_ln, 0)
+  ! call_name_push("")
+  ! list.push(g_call_mod, 0)
 
   @ nfn int = 0
   ? g_classic == 1
