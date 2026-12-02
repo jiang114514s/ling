@@ -79,6 +79,7 @@
 @ g_tystar int = 0              # parse_type_ref 读到的是不是 *T
 @ g_vcode *list.List            # 局部变量：类型码
 @ g_stcode *list.List           # 结构体字段：类型码
+@ g_stsd *list.List            # 字段是指针时，指向的结构体名哈希（链式字段要用）
 @ g_globcode *list.List         # 顶层全局变量：类型码
 @ g_gstr_pos *list.List         # 全局初值是字符串：这条全局在数据段里的地址
 @ g_gstr_off *list.List         # 该字符串在 rodata 尾部里的偏移（地址到 link 才定）
@@ -342,6 +343,10 @@
 
 # mov x0, x1（ORR x0, xzr, x1）
 = enc_mov_x0_x1() int
+# mov x1, x0（调用结果当 lvalue 时用）
+= enc_mov_x1_x0() int
+  ^ 0xAA0003E1
+
   ^ 0xAA0103E0
 
 = enc_ldr_x0_8() int
@@ -649,11 +654,12 @@
 
 # 记录一个字段。名字用哈希：结构体在顶层，函数在函数体里，
 # 名字撞了也只是查错字段，不会静默串数据（值也校验过）。
-= st_add(sth int, fh int, off int, code int)
+= st_add(sth int, fh int, off int, code int, sd int)
   ! list.push(g_stname, sth)
   ! list.push(g_stfield, fh)
   ! list.push(g_stoff, off)
   ! list.push(g_stcode, code)
+  ! list.push(g_stsd, sd)
 
 # 字段的类型码：`s.data[i]` 要靠它知道元素是 1 字节还是 8 字节
 = st_code(sth int, fh int) int
@@ -665,6 +671,14 @@
   ^ 0
 
 # 结构体大小：字段每 8 字节，整体按 8 对齐（和本编译器自己的布局一致）
+= st_sd(sth int, fh int) int
+  @ i int = list.len(g_stname) - 1
+  ~ i >= 0
+    ? list.get(g_stname, i) == sth and list.get(g_stfield, i) == fh
+      ^ list.get(g_stsd, i)
+    $ i = i - 1
+  ^ 0
+
 = st_size(sth int) int
   @ n int = 0
   @ i int = 0
@@ -704,8 +718,10 @@
     ! lx_next(l)
     ! parse_type_ref(l)
     @ fc int = cs_code()
-    ! st_add(sth, fh, off, fc)
-    $ off = off + 8
+    @ fsd0 int = 0
+    ? g_tystar == 1 or g_tyslice > 0
+      $ fsd0 = str.hash(g_tyname)
+    ! st_add(sth, fh, off, fc, fsd0)
   ^ 0
 
 # ══ 词法 ══════════════════════════════════════════════════════════════
@@ -1254,6 +1270,8 @@
     @ start int = l.pos
     @ q int = start
     ~ q < l.src.len and cast(int, l.src.data[q]) != 34
+      ? cast(int, l.src.data[q]) == 92
+        $ q = q + 1
       $ q = q + 1
     ? q >= l.src.len
       ! fail("字符串没有闭合")
@@ -1478,7 +1496,7 @@
     ! tmp_push()
     $ n = n + 1
   ? !at_sym(l, 41)
-    ! fail("函数调用的括号没闭合")
+    ! fail(str.cat3(str.cat3("第 ", str.num(l.line), " 行：函数调用的括号没闭合，当前 '"), l.name, "'"))
     ^ 1
   ! lx_next(l)
   ^ n
@@ -2239,6 +2257,18 @@
   ! lx_next(sc)
   @ go int = 1
   ~ go == 1 and sc.kind != 0
+    ? at_sym(sc, 40)
+      # 名字后面直接是 '('：调用结果也可以当 lvalue（`f(…).字段 = 值`）
+      @ dp int = 0
+      @ done int = 0
+      ~ sc.kind != 0 and done == 0
+        ? at_sym(sc, 40)
+          $ dp = dp + 1
+        ? at_sym(sc, 41)
+          $ dp = dp - 1
+          ? dp == 0
+            $ done = 1
+        ! lx_next(sc)
     ? at_sym(sc, 46)
       ! lx_next(sc)
       ? sc.kind == 2
@@ -2307,7 +2337,9 @@
     ? at_sym(l, 46) and l.kind != 0
       ! lx_next(l)
       ? l.kind == 2
-        $ g_tyname = str.cat3(g_tyname, ".", l.name)
+        # 带点的类型名（dyn.Vec）只取**最后一段**当结构体名 —— 宿主的做法
+        # （lingc.c:1155），结构体名在全局唯一。
+        $ g_tyname = l.name
         ! lx_next(l)
   ^ 0
 
@@ -2511,6 +2543,7 @@
 #   算地址 → （复合赋值先读旧值）→ 算右值 → 写回。
 = cs_expr_stmt(l *Lx) int
   @ op int = cs_peek_assign(l)
+
   ? op == 0
     ! cs_expr(l)
     ^ 0
@@ -2523,6 +2556,10 @@
   ? slot < 0
     $ gaddr = glob_addr(name)
     ? gaddr < 0
+      # 名字不是变量：如果它是本文件里的函数，那就是 `f(…).字段 = 值`
+      ? fn_index(name) >= 0
+        ! lx_next(l)                  # 吃掉函数名，cs_call 从 '(' 开始
+        ^ cs_assign_call_field(l, name)
       ! fail(str.cat3(str.cat3("第 ", str.num(l.line), " 行：'"), name, "' 没有声明过，不能赋值"))
       ^ 1
   ! lx_next(l)
@@ -2538,6 +2575,7 @@
         ^ 1
       @ fname2 str = l.name
       @ bcode2 int = var_code(name)
+
       ? bcode2 == 0
         $ bcode2 = glob_code(name)
       ? bcode2 == 3
@@ -2647,6 +2685,33 @@
     ! emit(enc_strb_x1())
   \
     ! emit(enc_str_x1())
+  ^ 0
+
+# 调用结果的字段赋值：`f(…).字段 = 值`（rt 的 test.ling 用它改全局状态）
+= cs_assign_call_field(l *Lx, name str) int
+  ! cs_call(l, name)                  # x0 = 调用结果（指针）
+  ! emit(enc_mov_x1_x0())             # x1 = 指针
+  ? at_sym(l, 46) and l.kind != 0
+    ! lx_next(l)
+    ? !(l.kind == 2)
+      ! fail("'.' 后面要跟字段名")
+      ^ 1
+    @ fh int = str.hash(l.name)
+    ! lx_next(l)
+    @ off int = st_lookup(g_esd, fh)
+    ? off < 0
+      ! fail("调用结果的类型里没有这个字段")
+      ^ 1
+    ! emit(enc_add_x1_imm(off))
+  ? !(at_sym(l, 61) and lx_at(l, 0) != 61)
+    ! fail("赋值缺 '='")
+    ^ 1
+  ! lx_next(l)
+  ! emit(enc_mov_x0_x1())
+  ! tmp_push()
+  ! cs_expr(l)
+  ! tmp_pop(1)
+  ! emit(enc_str_x1())
   ^ 0
 
 # &变量（局部：x29+(16+16n)；全局：绝对地址）
@@ -3037,7 +3102,7 @@
     ^ 1
   ! emit(enc_ldr_x0_field(off))
   $ g_etype = st_code(g_esd, fhash)
-  $ g_esd = 0
+  $ g_esd = st_sd(g_esd, fhash)
   ^ 0
 
 = cs_load_var(l *Lx, name str)
@@ -3065,6 +3130,8 @@
     @ start int = l.pos
     @ q int = start
     ~ q < l.src.len and cast(int, l.src.data[q]) != 34
+      ? cast(int, l.src.data[q]) == 92
+        $ q = q + 1
       $ q = q + 1
     ? q >= l.src.len
       ! fail("字符串没有闭合")
@@ -3222,7 +3289,7 @@
     ! tmp_push()
     $ n = n + 1
   ? !at_sym(l, 41)
-    ! fail("函数调用的括号没闭合")
+    ! fail(str.cat3(str.cat3("第 ", str.num(l.line), " 行：函数调用的括号没闭合，当前 '"), l.name, "'"))
     ^ 1
   ! lx_next(l)
   ^ n
@@ -3239,8 +3306,9 @@
       ! fail(str.cat3(str.cat3("第 ", str.num(l.line), " 行：'"), name, "' 的实参个数不对"))
       ^ 1
     $ g_etype = list.get(g_fnret, fi)
+    $ g_esd = list.get(g_fnret_sd, fi)
   \
-    $ g_etype = 0
+    ! ext_apply(name)
   ? n > 8
     ! fail("实参超过 8 个（寄存器不够）")
     ^ 1
@@ -3313,7 +3381,10 @@
         ^ 1
       ! lx_next(l)
       ! cs_type(l)
-      ! st_add(sth, fh, off, cs_code())
+      @ fsd int = 0
+      ? g_tystar == 1 or g_tyslice > 0
+        $ fsd = str.hash(g_tyname)
+      ! st_add(sth, fh, off, cs_code(), fsd)
       $ off = off + 8
   ? !at_sym(l, 125)
     ! fail("struct 少了收尾的 '}'")
@@ -3511,6 +3582,7 @@
 
 = ext_apply(qname str)
   @ i int = ext_find(qname)
+
   ? i < 0
     # 没命中：按限定名的模块前缀现读一次签名表。宿主对 sys/mem/str/io 是
     # 「自动补载」的，rt 里也确实有人不写 import 就用（bytes.ling 用 str.make
@@ -3531,6 +3603,10 @@
   ! lx_reset(l, src)
   ! lx_next(l)
   ~ l.kind != 0 and g_err == 0
+    ? cs_kw(l, "type")
+      # 库里的结构体也要登记：`var h: *Head = …` 的 Head 定义在别的模块里
+      ! cs_struct(l)
+      ~ (继续)
     ? cs_kw(l, "fn")
       ! lx_next(l)
       ? l.kind == 2
@@ -3637,6 +3713,7 @@
   $ g_vtype = list.new(16)
   $ g_vcode = list.new(16)
   $ g_stcode = list.new(64)
+  $ g_stsd = list.new(64)
   $ g_globcode = list.new(32)
   $ g_gstr_pos = list.new(8)
   $ g_gstr_off = list.new(8)
