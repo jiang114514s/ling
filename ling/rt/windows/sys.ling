@@ -1,0 +1,64 @@
+# 翎 运行时 · Windows 后端（ARM64 / WoA）
+#
+# Windows 不像 Unix 那样可以裸 svc：系统调用号表随版本漂移，微软承诺的稳定
+# 接口是 kernel32 等 DLL 的导出函数。所以这里走 call_import：编译器为每个导入
+# 项生成一段跳板（movabs 取 IAT 槽 -> ldr -> br），PE 里带标准导入目录。
+let STD_INPUT_HANDLE  = -10
+let STD_OUTPUT_HANDLE = -11
+let STD_ERROR_HANDLE  = -12
+
+var g_in: int = 0
+var g_out: int = 0
+var g_err: int = 0
+var written: int = 0
+var ready: bool = false
+
+fn init() {
+    if ready { return }
+    g_in  = call_import("GetStdHandle", STD_INPUT_HANDLE)
+    g_out = call_import("GetStdHandle", STD_OUTPUT_HANDLE)
+    g_err = call_import("GetStdHandle", STD_ERROR_HANDLE)
+    ready = true
+}
+
+# fd 这里直接是 HANDLE；io 层传 1/2 时映射到标准输出/错误
+fn handle_of(fd: int) -> int {
+    init()
+    if fd == 2 { return g_err }
+    return g_out
+}
+
+// 从标准输入读一段。ReadFile 的最后一个参数是 &bytesRead（这里复用 written 槽）。
+fn read_stdin(buf: *byte, n: int) -> int {
+    init()
+    written = 0
+    call_import("ReadFile", g_in, buf, n, addr_of(written), 0)
+    return written
+}
+
+fn write(fd: int, p: *byte, n: int) -> int {
+    written = 0
+    call_import("WriteFile", handle_of(fd), p, n, addr_of(written), 0)
+    return written
+}
+
+fn write_str(s: str) -> int { return write(1, s.data, s.len) }
+fn exit(code: int) { call_import("ExitProcess", code); while true { } }
+fn getpid() -> int { return call_import("GetCurrentProcessId") }
+
+fn unsupported() -> int { return -1 }
+fn sleep_ms(ms: int) -> int { return unsupported() }
+fn yield() -> int { return unsupported() }
+fn uptime_ms() -> int { return unsupported() }
+fn uname(out: *byte) -> int { return unsupported() }
+fn sysname() -> str { return "windows" }
+fn read_file(path: str, buf: *byte, n: int) -> int { return unsupported() }
+fn open(path: str, flags: int) -> int { return unsupported() }
+fn close(fd: int) -> int { return unsupported() }
+fn fork() -> int { return unsupported() }
+fn spawn(path: str) -> int { return unsupported() }
+fn wait(st: *int) -> int { return unsupported() }
+fn kill(pid: int, sig: int) -> int { return unsupported() }
+fn signal(sig: int, h: int) -> int { return unsupported() }
+fn sigreturn(pc: int) -> int { return unsupported() }
+fn has_files() -> bool { return false }

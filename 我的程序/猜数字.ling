@@ -1,0 +1,32 @@
+> io
+> rand
+> time
+
+= main() int
+  ! io.println("我想好了一个 1~100 的数，你猜猜看")
+  @ 随机 *rand.Rng = rand.new(time.now_ms())
+  @ 答案 int = rand.below(随机, 100) + 1
+  @ 次数 int = 0
+
+  ~ true
+    @ 猜 int = io.ask_int("第 " + str.num(次数 + 1) + " 猜：", -1)
+
+    ? io.eof()                      # 真的没有输入了（比如管道读完 / 窗口关了）
+      ! io.println("没收到输入，先退出")
+      ~ (跳出)
+
+    ? 猜 == -1                      # 输入了，但不是个数字
+      ! io.println("请输入一个 1~100 的整数")
+      ~ (继续)
+
+    $ 次数 = 次数 + 1
+    ? 猜 < 答案
+      ! io.println("小了")
+    \ 猜 > 答案
+      ! io.println("大了")
+    \
+      ! io.println("猜对了！你用了 " + str.num(次数) + " 次")
+      ~ (跳出)
+
+  ! io.println("答案是 " + str.num(答案))
+  ^ 0

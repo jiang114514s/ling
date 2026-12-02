@@ -1,0 +1,12 @@
+import "errno"
+import "io"
+
+fn main() -> int {
+    io.println(errno.describe(-2))
+    io.println(errno.describe(-13))
+    io.println(errno.of_errno(errno.ENOMEM))
+    io.println(errno.check(0))
+    io.println(errno.check(-32))
+    if errno.is_err(-1) { io.println("负数被认成错误") }
+    return 0
+}

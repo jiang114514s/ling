@@ -1,0 +1,35 @@
+> io
+> rand
+> time
+> str
+
+= main() int
+  ! io.println("=== 猜数字演示 ===")
+  ! io.println("谜底范围 1-10，猜猜看")
+
+  @ rng *rand.Rng = rand.new(time.now_ms())
+  @ secret int = rand.below(rng, 10) + 1
+  @ 次数 int = 0
+
+  ~ true
+    @ guess int = io.ask_int("第 " + str.num(次数 + 1) + " 猜：", -1)
+
+    ? io.eof()
+      ! io.println("没收到输入，先退出")
+      ~ (跳出)
+
+    ? guess < 1 or guess > 10
+      ! io.println("请输入 1~10 之间的整数")
+      ~ (继续)
+
+    $ 次数 = 次数 + 1
+
+    ? guess < secret
+      ! io.println("小了")
+    \ guess > secret
+      ! io.println("大了")
+    \
+      ! io.println("猜对🎉 你用了 " + str.num(次数) + " 次")
+      ~ (跳出)
+
+  ^ 0

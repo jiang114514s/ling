@@ -1,0 +1,17 @@
+# 翎 运行时 · 拼装与对齐
+import "str"
+
+fn kv(k: str, v: int) -> str { return k + str.num(v) }
+fn pad(s: str, w: int) -> str { return str.pad(s, w) }
+fn line(n: int) -> str { return str.repeat("-", n) }
+fn join_nums(l: []int, sep: str) -> str {
+    var out = ""
+    var i = 0
+    while i < l.len {
+        if i > 0 { out = out + sep }
+        out = out + str.num(l[i])
+        i += 1
+    }
+    return out
+}
+fn hexline(v: int) -> str { return str.hex(v) }

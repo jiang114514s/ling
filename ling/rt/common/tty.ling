@@ -1,0 +1,71 @@
+# 翎 运行时 · 终端控制（ANSI 转义）
+#
+# ROADMAP 里点名缺的一块。全部走 ESC 序列，没有系统依赖：
+# 输出一堆字节到标准输出，是不是真终端由调用方用 tty.is_tty() 判断。
+#
+# 为什么不做成「自动探测终端」：WrenOS 只有一个输出流，Android 上
+# 有时是 logcat 而不是 tty。把「猜」交给调用方，这里只当字节生成器。
+
+import "io"
+import "str"
+
+let ESC = "\x1b"        # 转义开始
+
+# ── 光标 ──────────────────────────────────────────────────────────────
+fn home() -> str { return ESC + "[H" }
+fn up(n: int) -> str { return ESC + "[" + str.num(n) + "A" }
+fn down(n: int) -> str { return ESC + "[" + str.num(n) + "B" }
+fn right(n: int) -> str { return ESC + "[" + str.num(n) + "C" }
+fn left(n: int) -> str { return ESC + "[" + str.num(n) + "D" }
+fn col(n: int) -> str { return ESC + "[" + str.num(n) + "G" }
+fn row(n: int) -> str { return ESC + "[" + str.num(n) + "d" }
+
+# ── 清屏 ──────────────────────────────────────────────────────────────
+fn clear() -> str { return ESC + "[2J" }
+fn clear_line() -> str { return ESC + "[2K" }
+fn clear_to_end() -> str { return ESC + "[0K" }
+fn scroll_up(n: int) -> str { return ESC + "[" + str.num(n) + "S" }
+fn scroll_down(n: int) -> str { return ESC + "[" + str.num(n) + "T" }
+
+# ── 样式 ──────────────────────────────────────────────────────────────
+# 0 复位 · 1 粗 · 2 淡 · 3 斜 · 4 下划线 · 5 闪烁 · 7 反显 · 9 删除线
+fn style(n: int) -> str { return ESC + "[" + str.num(n) + "m" }
+fn reset() -> str { return ESC + "[0m" }
+fn bold() -> str { return ESC + "[1m" }
+fn dim() -> str { return ESC + "[2m" }
+fn italic() -> str { return ESC + "[3m" }
+fn underline() -> str { return ESC + "[4m" }
+fn blink() -> str { return ESC + "[5m" }
+fn reverse() -> str { return ESC + "[7m" }
+fn strike() -> str { return ESC + "[9m" }
+
+# ── 颜色（8 色 + 亮色，前景 30-37 / 90-97，背景 40-47 / 100-107）──
+fn fg(n: int) -> str { return ESC + "[" + str.num(30 + n) + "m" }
+fn bg(n: int) -> str { return ESC + "[" + str.num(40 + n) + "m" }
+fn fg_bright(n: int) -> str { return ESC + "[" + str.num(90 + n) + "m" }
+fn bg_bright(n: int) -> str { return ESC + "[" + str.num(100 + n) + "m" }
+
+# 256 色 / 真彩：终端支持时才好看，不支持就退化成原样
+fn fg256(n: int) -> str { return ESC + "[38;5;" + str.num(n) + "m" }
+fn bg256(n: int) -> str { return ESC + "[48;5;" + str.num(n) + "m" }
+fn fg_rgb(r: int, g: int, b: int) -> str {
+    return ESC + "[38;2;" + str.num(r) + ";" + str.num(g) + ";" + str.num(b) + "m"
+}
+fn bg_rgb(r: int, g: int, b: int) -> str {
+    return ESC + "[48;2;" + str.num(r) + ";" + str.num(g) + ";" + str.num(b) + "m"
+}
+
+# ── 窗口标题 / 响铃 ───────────────────────────────────────────────────
+fn title(s: str) -> str { return ESC + "]0;" + s + "\x07" }
+fn bell() -> str { return "\x07" }
+
+# ── 把一段文本包上样式（省得记复位）──────────────────────────────────
+fn wrap(s: str, style_seq: str) -> str { return style_seq + s + reset() }
+
+# ── 便捷输出：直接往标准输出打，不返回值 ─────────────────────────────
+fn print(s: str) { io.put(s) }
+fn println(s: str) { io.println(s) }
+fn at(col_n: int, row_n: int, s: str) {
+    io.put(col(col_n) + row(row_n) + s)
+}
+fn paint(s: str, style_seq: str) { io.put(wrap(s, style_seq)) }

@@ -1,0 +1,57 @@
+# 引线语法的正式回归：每一行都以「标记 + 空格」开头
+> io
+
+: Point
+  x int
+  y int
+
+= add(a int, b int) int
+  ^ a + b
+
+= sign(n int) str
+  ? n > 0
+    ^ "正"
+  \ n == 0
+    ^ "零"
+  \
+    ^ "负"
+
+= sum_to(n int) int
+  @ acc int = 0
+  @ i int = 1
+  ~ i <= n
+    $ acc = acc + i
+    $ i = i + 1
+  ^ acc
+
+= evens(n int) int
+  @ c int = 0
+  * k in 0..n
+    ? k % 2 != 0
+      ~ (继续)
+    $ c = c + 1
+    ! io.println(k)
+  ^ c
+
+= main() int
+  @ p Point
+  $ p.x = 3
+  $ p.y = 4
+  ! io.println(add(p.x, p.y))
+
+  ! io.println(sign(5))
+  ! io.println(sign(0))
+  ! io.println(sign(-7))
+
+  ! io.println(sum_to(10))
+  ! io.println(evens(8))
+
+  # while + 跳出
+  @ i int = 0
+  ~ i < 100
+    $ i = i + 1
+    ? i == 4
+      ~ (跳出)
+  ! io.println(i)
+
+  ^ 0

@@ -1,0 +1,39 @@
+# 引线语法的跨系统用例：同一份源码在 WrenOS(QEMU) 与 Linux 上跑，输出必须逐字一致
+> io
+
+: Point
+  x int
+  y int
+
+= fib(n int) int
+  ? n < 2
+    ^ n
+  ^ fib(n - 1) + fib(n - 2)
+
+= main() int
+  ! io.println("@@LING-BEGIN@@")
+
+  @ p Point
+  $ p.x = 7
+  $ p.y = 11
+  ! io.println(p.x + p.y)
+
+  * i in 0..8
+    ! io.println(fib(i))
+
+  @ acc int = 0
+  @ k int = 1
+  ~ k <= 5
+    $ acc = acc + k * k
+    $ k = k + 1
+  ! io.println(acc)
+
+  ? acc > 50
+    ! io.println("大")
+  \ acc > 20
+    ! io.println("中")
+  \
+    ! io.println("小")
+
+  ! io.println("@@LING-END@@")
+  ^ 0

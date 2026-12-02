@@ -1,0 +1,2 @@
+78d8cafe76465f0d4e522b0987451cb8ef563fab076b3691b687672eefb3e06e  ling-v1.2.1-aarch64-linux.tar.gz
+ec1ca7067fe6549d539dc2046757f748f0fef10f6bbcb9a9c31815ddc13acc34  ling-v1.2.1-src.tar.gz

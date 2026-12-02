@@ -1,0 +1,26 @@
+> io
+> event
+> time
+> 手机
+> dyn
+
+= show(kind: int, value: int)
+  @ t *dyn.Text = dyn.text()
+  ! dyn.add(t, "事件#")
+  ! dyn.add_num(t, kind)
+  ! dyn.add(t, "=")
+  ! dyn.add_num(t, value)
+  @ msg str = dyn.string(t)
+  ! 手机.通知(msg)
+  ! 手机.震动(10)
+  ! io.println(msg)
+  ! dyn.text_free(t)
+
+= main() int
+  @ q *event.Queue = event.queue(1)
+  @ now int = time.now_ms()
+  ! event.add(q, now, 1, 10, show)
+  ! event.add(q, now, 2, 20, show)
+  ! event.poll(q, now)
+  ! event.free(q)
+  ^ 0

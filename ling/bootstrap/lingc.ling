@@ -1,0 +1,1733 @@
+# 翎的自举编译器 · 第三步：能编译带函数/变量/控制流的程序
+#
+# 它读一份 .ling 源文件，自己做词法、语法、代码生成、标号回填，自己写 ELF 容器。
+#
+#   用法：ling run bootstrap/lingc.ling 源文件.ling 输出文件
+#
+# 支持的子集（全部是引线形式）：
+#   > 模块                     引入（这一版只做记号，不真链接）
+#   = 名字(参数 类型, ...) 返回类型
+#     @ x 类型 = 表达式        局部变量（栈帧槽位）
+#     $ x = 表达式             赋值
+#     ! 函数(实参...)          调用
+#     ^ 表达式                 返回（main 的返回值就是进程退出码）
+#     ? 条件 / \ / \ 条件      分支
+#     ~ 条件 / ~ (跳出) / ~ (继续)   循环
+#   表达式：整数、名字、调用、+ - * / %、比较、一元负号、括号
+#
+> io
+> bytes
+> fs
+> args
+> str
+> mem
+> list
+
+@ TEXT_VA int = 4194304
+@ TEXT_OFF int = 4096
+@ SYS_EXIT int = 93
+@ SRC_MAX int = 65536
+@ MAX_SLOT int = 2047
+@ DATA_VA int = 12582912       # 全局数据段基址（0xC00000，页对齐）。
+                               # 代码段离它还远（自举编译器 text 才 60KB 出头），
+                               # 固定下来才能在**解析期**就算出每个全局的地址。          # 16 字节一槽，sp 相对 imm12÷8 的上限是 4095
+@ TMP_SLOT int = 64            # 表达式求值的临时栈：留够嵌套深度
+
+@ g_err int = 0
+@ g_line int = 0
+
+# 代码缓冲与表
+@ g_code *bytes.Buf
+@ g_data *bytes.Buf
+@ g_str_pos *list.List
+@ g_str_off *list.List
+@ g_lab_pos *list.List         # 标号 -> 代码位置（-1 = 还没到）
+@ g_fx_pos *list.List          # 待回填的指令位置
+@ g_fx_lab *list.List          # 待回填的目标标号
+@ g_fx_cond *list.List         # -1 = b，0..15 = b.cond 的条件码
+@ g_call_pos *list.List        # 待回填的调用点
+@ g_call_fn *list.List         # 目标函数下标
+@ g_vhash *list.List           # 局部变量：名字哈希
+@ g_vslot *list.List           # 局部变量：槽号
+@ g_vtype *list.List           # 局部变量：类型名哈希（0 = 无类型信息）
+@ g_stname *list.List          # 结构体名哈希（按声明顺序，-1 = 当前未声明）
+@ g_stfield *list.List         # 字段名哈希
+@ g_stoff *list.List
+@ g_globhash *list.List        # 顶层全局变量：名字哈希
+@ g_globaddr *list.List        # 顶层全局变量：绝对地址
+@ g_globtype *list.List        # 顶层全局变量：类型名哈希（0 = 没写类型）
+@ g_globdata *bytes.Buf        # 已初始化的字节（未初始化的落 .bss，内核清零）           # 字段字节偏移
+@ g_nslot int = 0
+@ g_tmpsz int = 0               # 表达式求值临时栈：当前占用 / 峰值
+@ g_tmpmax int = 0
+@ g_fsize int = 0               # 当前函数的帧大小（字节），序言与尾声共用
+@ g_fnhash *list.List          # 函数名哈希
+@ g_fnaddr *list.List          # 函数入口位置
+@ g_fnnargs *list.List         # 参数个数
+@ g_ret_lab int = 0 - 1        # 当前函数的收尾标号
+@ g_loop_top *list.List
+@ g_loop_out *list.List
+@ g_subsp_at *list.List         # 每个函数 sub sp 指令的位置（用于回填帧大小）
+@ g_subsp_cnt *list.List        # 该函数已发了多少条 sub sp
+
+# ══ AArch64 指令编码 ══════════════════════════════════════════════════
+
+= enc_movz(rd int, imm int) int
+  ^ 0xD2800000 | ((imm & 65535) << 5) | (rd & 31)
+
+= enc_movk(rd int, imm int, shift int) int
+  ^ 0xF2800000 | (((shift / 16) & 3) << 21) | ((imm & 65535) << 5) | (rd & 31)
+
+= enc_svc(imm int) int
+  ^ 0xD4000001 | ((imm & 65535) << 5)
+
+= enc_push_x(n int) int
+  ^ 0xF81F0FE0 | (n & 31)
+
+= enc_pop_x(n int) int
+  ^ 0xF84107E0 | (n & 31)
+
+# ldr xn, [sp]：读栈顶但不动 sp。用来把压在栈里的左操作数取回 x1
+# 而不必立刻弹栈 —— 弹了就丢了，pop 拿回来的是「刚压的左值」而不是右值。
+= enc_peek_x(n int) int
+  ^ 0xF94003E0 | (n & 31)
+
+# ── 表达式求值的临时栈 ────────────────────────────────────────────────
+# 二元运算会把左右两个值都压栈，嵌套越深压得越多。这些空间在 sp 以下，
+# 不在局部槽区里，所以帧必须另外留出这一段 —— 少留了不会立刻报错，
+# 而是悄悄踩到调用者的栈（实测 -5+100/4 返回 251 而不是 20）。
+
+= tmp_push()
+  ! emit(enc_push_x(0))
+  $ g_tmpsz = g_tmpsz + 1
+  ? g_tmpsz > g_tmpmax
+    $ g_tmpmax = g_tmpsz
+
+= tmp_pop(n int)
+  ! emit(enc_pop_x(n))
+  $ g_tmpsz = g_tmpsz - 1
+
+= enc_add_x0_x1_x0() int
+  ^ 0x8B000020
+
+= enc_sub_x0_x1_x0() int
+  ^ 0xCB000020
+
+# 左减右：x0 = 左 - 右。
+# 早先用的是 enc_sub_x0_x1_x0（= 右 - 左）。加法乘法对称，看不出来；
+# 减法一换位置就全错：`(10-4)` 算出 -6，5*(10-4) 成了 5*-6 = -30。
+= enc_sub_left() int
+  ^ 0xCB010000
+
+= enc_mul_x0_x1_x0() int
+  ^ 0x9B007C20
+
+# 左除右：x0 = 左 ÷ 右
+= enc_div_left() int
+  ^ 0x9AC10C00
+
+= enc_neg_x0() int
+  ^ 0xCB0003E0
+
+# 取余：AArch64 没有 srem，得自己算 a - (a/b)*b
+= enc_sdiv_x2_x1_x0() int
+  ^ 0x9AC00C22
+
+# sdiv x2, x0, x1 —— 右操作数在 x0、左操作数在 x1（取余方向不能反）
+= enc_sdiv_x2_x0_x1() int
+  ^ 0x9AC10C02
+
+# msub 的操作数顺序（让 gcc 生成同一条指令反推，别照记忆写）：
+#   源码 `a - (a/b)*b` → gcc 给的是  msub x0, x2, x1, x0
+# 即 Rd = Rm - Rn*Ra：Rm 是被减数、Ra 是被乘数。
+# 我原先写成 `msub x0, x2, x0, x1`（Rm/Ra 互换），算成 x1 - x2*x0，
+# 47%5 得 94 而不是 2。乘加交换律掩盖不了这种错，只有取余会暴露。
+= enc_msub_mod() int
+  ^ 0x9B018040
+
+= enc_cmp_x1_x0() int
+  ^ 0xEB00003F
+
+# cmp x0, x1 = 「左 cmp 右」，与 binary_ready 的 x0=左 / x1=右 一致。
+# 用 cmp x1,x0 的话条件码全反：`if a < b` 会走成 `b < a`。
+= enc_cmp_left() int
+  ^ 0xEB01001F
+
+# cset x0, <条件>：把刚 cmp 出来的标志位变成 0/1。
+# 这六个值全部由 objdump 实测反推（别照记忆写位段）：
+#   eq=0x9A9F17E0 ne=0x9A9F07E0 ge=0x9A9FB7E0
+#   lt=0x9A9FA7E0 gt=0x9A9FD7E0 le=0x9A9FC7E0
+# 条件码在 bit12-15，且编码里是「取反的条件」—— eq(0000) 存的是 0001。
+= enc_cset(cond int) int
+  ? cond == 0
+    ^ 0x9A9F17E0
+  ? cond == 1
+    ^ 0x9A9F07E0
+  ? cond == 10
+    ^ 0x9A9FB7E0
+  ? cond == 11
+    ^ 0x9A9FA7E0
+  ? cond == 12
+    ^ 0x9A9FD7E0
+  \ cond == 13
+    ^ 0x9A9FC7E0
+  ^ 0x9A9F07E0
+
+= enc_cmp_x0_zero() int
+  ^ 0xF100001F
+
+= enc_prologue() int
+  ^ 0xA9BF7BFD
+
+= enc_mov_x29_sp() int
+  ^ 0x910003FD
+
+= enc_sub_sp(imm int) int
+  ^ 0xD10003FF | ((imm & 4095) << 10)
+
+= enc_mov_sp_x29() int
+  ^ 0x910003BF
+
+# add sp, sp, #imm：这族的 imm12 **不缩放**，就是字节数本身
+# 实测 #0=0x910003FF #16=0x910043FF #32=0x910083FF #272=0x910443FF
+#
+# 坑：这个编码器收**字节数**，而 enc_sub_sp 也收字节数。
+# 早先尾声写成 enc_add_sp(槽数) —— 一算就是 16 倍，栈当场失衡：
+# 序言 sub #0x60、尾声 add #0x600，函数一返回 sp 就飞到天上去了。
+= enc_add_sp(nbytes int) int
+  ^ 0x910003FF | ((nbytes & 4095) << 10)
+
+# stp/ldp 一对寄存器的字段布局（GNU as 实测反推）：
+#   Rt2 在 bit10-14，Rn 在 bit5-9，Rt 在 bit0-4
+#   stp x29,x30,[sp,#0]  = 0xA9007BFD   ldp x29,x30,[x29,#0] = 0xA9407BBD
+#   stp x29,x30,[sp,#16] = 0xA9017BFD   ldp x29,x30,[x29,#16]= 0xA9417BBD
+# 注意 ldp 那条的 Rt(x29)=29、Rn(x29)=29，Rt2(x30)=30，位段与 stp 不同。
+# stp 的位段（GNU as 实测反推，别照记忆写）：
+#   stp x0,  x1, [sp, #0]  = 0xA90007E0   → Rt=0 在 bit0-4
+#   stp x19, x20, [sp, #0] = 0xA90053F3   → Rt=19, Rt2=20 在 bit10-14
+#   stp x19, x20, [x9,#16] = 0xA9015133   → Rn=9 在 bit5-9，imm12 在 bit15-26
+# 偏移每 8 字节一格：#0/#16/#32 分别是 imm=0/2/4（0xA900/0xA901/0xA902）。
+# 早先按「imm12 在 bit10」写是错的 —— 那会和 Rt2 抢位段。
+= enc_stp_pair_at(rn int, slot int) int
+  @ imm int = slot & 4095
+  ^ 0xA9000000 | (imm << 15) | (30 << 10) | ((rn & 31) << 5) | 29
+
+# ldp 同布局，只是 load 位不同：ldp x29,x30,[x29,#0] = 0xA9407BBD
+= enc_ldp_pair_at(rn int, slot int) int
+  @ imm int = slot & 4095
+  ^ 0xA9400000 | (imm << 15) | (30 << 10) | ((rn & 31) << 5) | 29
+
+= enc_epilogue() int
+  ^ 0xA8C17BFD
+
+= enc_ret() int
+  ^ 0xD65F03C0
+
+= enc_stur_x0(off int) int
+  ^ enc_stur_xn(0, off)
+
+= enc_stur_xn(n int, off int) int
+  ^ 0xF8000000 | (((0 - off) & 511) << 12) | (29 << 5) | (n & 31)
+
+= enc_ldur_x0(off int) int
+  ^ 0xF8400000 | (((0 - off) & 511) << 12) | (29 << 5)
+
+# ── 结构体字段访存 ────────────────────────────────────────────────────
+# `p.字段` 编译成三步：把 p 的指针从槽里读出来 → 加字段偏移 → ldr/str。
+# 偏移都是 8 的倍数，用 [x1,#imm] 一条指令够，不必上寄存器索引。
+#
+# 编码全部由 objdump 实测反推（别照记忆写）：
+#   ldr x0, [x1, #0]  = 0xF9400020      str x0, [x1, #0]  = 0xF9000020
+#   ldr x0, [x1, #8]  = 0xF9400420      add  x0, x1, #8  = 0x91002020
+#   ldr x0, [x1, #16] = 0xF9400820
+# 字段偏移的 imm12 在 bit10-21，也是「字节偏移 ÷ 8」。
+
+# 全局变量访存：地址已装进 x1
+#   ldr x0, [x1] = 0xF9400020   str x0, [x1] = 0xF9000020
+# （objdump 实测，见 tools/enc_check_host.py）
+= enc_ldr_x1() int
+  ^ 0xF9400020
+
+= enc_str_x1() int
+  ^ 0xF9000020
+
+= enc_ldr_field(off int) int
+  ^ 0xF9400000 | (((off / 8) & 4095) << 10) | (1 << 5) | 0
+
+= enc_str_field(off int) int
+  ^ 0xF9000000 | (((off / 8) & 4095) << 10) | (1 << 5) | 0
+
+= enc_add_x1_imm(off int) int
+  ^ 0x91000001 | ((off & 4095) << 10)
+
+# ── 局部变量的访存 ────────────────────────────────────────────────────
+# 基址是 **x29**（帧指针），不是 sp。
+#
+# 踩过的坑：用 sp 作基址时，`@ a = 1  @ b = 2  ^ a + b` 算成 2（a+a）。
+# 因为求 a 时 push 过一次，sp 已经下移 16，接着 `ldr b` 的 [sp,#32]
+# 实际读到的是槽 0 —— 位移了整整一个槽，且不报错。
+# 表达式求值本来就要反复 push/ppop，sp 一直在动；x29 一个函数里恒定。
+#
+# stur/ldur 的 imm9 只有 ±256 字节，16 字节一槽就是 15 个局部变量 ——
+# 编译器自己都写不下（compile() 有二十来个局部量）。改用 str/ldr 的
+# imm12（偏移 ÷ 8），上限 2047 槽 ≈ 32 KiB。
+#
+# 帧内布局（相对 x29 == 帧底）：
+#     0  .. 15    x29 / x30 的保存处
+#     16 ..       局部槽 0、1、2…（每槽 16 字节）
+# 槽 n 在字节偏移 16 + 16n，imm12 = (16 + 16n)/8 = 2n + 2。
+= enc_str_fp(rn int, slot int) int
+  ^ 0xF9000000 | ((((slot * 2) + 2) & 4095) << 10) | (29 << 5) | (rn & 31)
+
+= enc_ldr_fp(rn int, slot int) int
+  ^ 0xF9400000 | ((((slot * 2) + 2) & 4095) << 10) | (29 << 5) | (rn & 31)
+
+= str_slot(rn int, slot int)
+  ? slot > 2047
+    ! fail("栈槽超出 imm12 寻址范围（上限 2047 个）")
+    ^ 1
+  ! emit(enc_str_fp(rn, slot))
+  ^ 0
+
+= ldr_slot(rn int, slot int)
+  ? slot > 2047
+    ! fail("栈槽超出 imm12 寻址范围（上限 2047 个）")
+    ^ 1
+  ! emit(enc_ldr_fp(rn, slot))
+  ^ 0
+
+= emit(ins int)
+  ! bytes.put_le32(g_code, ins)
+
+= enc_imm64(rd int, v int)
+  ! emit(enc_movz(rd, v & 65535))
+  ? (v >> 16) != 0
+    ! emit(enc_movk(rd, (v >> 16) & 65535, 16))
+  ? (v >> 32) != 0
+    ! emit(enc_movk(rd, (v >> 32) & 65535, 32))
+  ? (v >> 48) != 0
+    ! emit(enc_movk(rd, (v >> 48) & 65535, 48))
+
+= pc() int
+  ^ bytes.len(g_code)
+
+= put_le(xs *bytes.Buf, v int, n int)
+  @ i int = 0
+  ~ i < n
+    ! bytes.put(xs, (v >> (i * 8)) & 255)
+    $ i = i + 1
+
+# ── 标号与回填 ────────────────────────────────────────────────────────
+
+= new_label() int
+  ! list.push(g_lab_pos, -1)
+  ^ list.len(g_lab_pos) - 1
+
+= place(lab int)
+  ! list.set(g_lab_pos, lab, pc())
+
+= fix_pos(fix int) int
+  ^ list.get(g_fx_pos, fix)
+
+= fix_lab(fix int) int
+  ^ list.get(g_fx_lab, fix)
+
+= fix_cond(fix int) int
+  ^ list.get(g_fx_cond, fix)
+
+# 生成一条分支，目标可能还没落位 —— 先占位，最后统一回填
+= jmp_cond(lab int, cond int)
+  @ p int = pc()
+  ? cond < 0
+    ! emit(0x14000000)
+  \
+    ! emit(0x54000000 | cond)
+  ! list.push(g_fx_pos, p)
+  ! list.push(g_fx_lab, lab)
+  ! list.push(g_fx_cond, cond)
+
+= jmp(lab int)
+  ! jmp_cond(lab, 0 - 1)
+
+# 条件码：0=EQ 1=NE 10=GE 11=LT 12=GT 13=LE
+# （原先还有 invert_cond，把「条件成立」翻成「条件不成立」好让分支跳过；
+#  改用 0/1 协议后，st_if / st_while 直接 `cmp x0,#0` 再按 EQ 跳，
+#  取反就不必要了 —— 少一个地方藏 off-by-one。）
+
+= patch_all() int
+  @ i int = 0
+  ~ i < list.len(g_fx_pos)
+    @ p int = fix_pos(i)
+    @ lab int = fix_lab(i)
+    @ cond int = fix_cond(i)
+    @ target int = list.get(g_lab_pos, lab)
+    ? target < 0
+      ! fail("内部错误：有分支的目标标号没落位")
+      ^ 1
+    @ delta int = target - p
+    ? cond < 0
+      ! wr32(p, 0x14000000 | ((delta >> 2) & 67108863))
+    \
+      ! wr32(p, 0x54000000 | (((delta >> 2) & 524287) << 5) | cond)
+    $ i = i + 1
+  @ j int = 0
+  ~ j < list.len(g_call_pos)
+    @ p int = list.get(g_call_pos, j)
+    @ fi int = list.get(g_call_fn, j)
+    @ target int = list.get(g_fnaddr, fi)
+    ? target < 0
+      ! fail("内部错误：调用了一个没有生成的函数")
+      ^ 1
+    ! wr32(p, 0x94000000 | (((target - p) >> 2) & 67108863))
+    $ j = j + 1
+  @ k int = 0
+  ~ k < list.len(g_str_pos)
+    @ p int = list.get(g_str_pos, k)
+    # 字符串字节在产物里的**文件偏移**是 TEXT_OFF + len(code) + off，
+    # 但它被装载到的**内存地址**是 TEXT_VA + len(code) + off —— 段内 addr 与
+    # fileoff 差一个 TEXT_OFF。以前这里多加了 TEXT_OFF，字符串地址整体偏 4 KiB，
+    # 指到代码段尾的空白页上，读出来是 0（空串）。
+    @ addr int = TEXT_VA + bytes.len(g_code) + list.get(g_str_off, k)
+    ! wr32(p, enc_movz(0, addr & 65535))
+    ! wr32(p + 4, enc_movk(0, (addr >> 16) & 65535, 16))
+    ! wr32(p + 8, enc_movk(0, (addr >> 32) & 65535, 32))
+    ! wr32(p + 12, enc_movk(0, (addr >> 48) & 65535, 48))
+    $ k = k + 1
+  ^ 0
+
+= wr32(pos int, v int)
+  $ g_code.d[pos] = cast(byte, v & 255)
+  $ g_code.d[pos + 1] = cast(byte, (v >> 8) & 255)
+  $ g_code.d[pos + 2] = cast(byte, (v >> 16) & 255)
+  $ g_code.d[pos + 3] = cast(byte, (v >> 24) & 255)
+
+# ── 循环栈（跳出 / 继续 要用）────────────────────────────────────────
+
+= push_loop(top int, out int)
+  ! list.push(g_loop_top, top)
+  ! list.push(g_loop_out, out)
+
+= pop_loop()
+  ! list.pop(g_loop_top)
+  ! list.pop(g_loop_out)
+
+= loop_depth() int
+  ^ list.len(g_loop_top)
+
+= loop_top() int
+  ^ list.get(g_loop_top, list.len(g_loop_top) - 1)
+
+= loop_out() int
+  ^ list.get(g_loop_out, list.len(g_loop_out) - 1)
+
+# ── 局部变量槽位 ──────────────────────────────────────────────────────
+
+= new_slot_h(h int) int
+  ^ new_slot_ht(h, 0)
+
+# 带类型的登记。结构体指针变量（`@ p *P`）要把 P 的名字哈希记下来，
+# 否则 `p.字段` 不知道该去哪张表里查字段。
+= new_slot_ht(h int, th int) int
+  @ slot int = g_nslot
+  $ g_nslot = g_nslot + 1
+  ? g_nslot > MAX_SLOT
+    ! fail(str.cat3("局部变量太多（这一版上限 ", str.num(MAX_SLOT), " 个）"))
+  ! list.push(g_vhash, h)
+  ! list.push(g_vslot, slot)
+  ! list.push(g_vtype, th)
+  ^ slot
+
+= new_slot(name str) int
+  ^ new_slot_ht(str.hash(name), 0)
+
+= new_slot_t(name str, tname str) int
+  ^ new_slot_ht(str.hash(name), str.hash(tname))
+
+= var_slot(name str) int
+  @ h int = str.hash(name)
+  @ i int = list.len(g_vhash) - 1
+  ~ i >= 0
+    ? list.get(g_vhash, i) == h
+      ^ list.get(g_vslot, i)
+    $ i = i - 1
+  ^ 0 - 1
+
+# 查变量的类型名哈希（0 = 声明时没写类型）
+= var_type(name str) int
+  @ h int = str.hash(name)
+  @ i int = list.len(g_vhash) - 1
+  ~ i >= 0
+    ? list.get(g_vhash, i) == h
+      ^ list.get(g_vtype, i)
+    $ i = i - 1
+  ^ 0
+
+= store_slot(slot int)
+  ! str_slot(0, slot)
+
+= load_slot(slot int)
+  ! ldr_slot(0, slot)
+
+# ── 结构体 ────────────────────────────────────────────────────────────
+# 声明形式（引线）：
+#     : 名字
+#       字段名 类型
+#       字段名 类型
+#
+# 布局和宿主一致：字段从偏移 0 起、每个 8 字节（所有值都塞在一个 64 位字里，
+# int 与指针同宽）。这一版只支持 int/指针/str 这类「塞得进一个字」的类型。
+
+= st_lookup(sth int, fh int) int
+  @ i int = list.len(g_stname) - 1
+  ~ i >= 0
+    ? list.get(g_stname, i) == sth and list.get(g_stfield, i) == fh
+      ^ list.get(g_stoff, i)
+    $ i = i - 1
+  ^ 0 - 1
+
+# 记录一个字段。名字用哈希：结构体在顶层，函数在函数体里，
+# 名字撞了也只是查错字段，不会静默串数据（值也校验过）。
+= st_add(sth int, fh int, off int)
+  ! list.push(g_stname, sth)
+  ! list.push(g_stfield, fh)
+  ! list.push(g_stoff, off)
+
+= struct_fields() int
+  ^ list.len(g_stname)
+
+# 解析 `: 名字` 后面缩进的那一块字段声明
+= parse_struct(l *Lx) int
+  # 字段块的缩进基准 = **冒号自己**的列。
+  # 不能取结构体名的列：`: P` 里的 P 和它的第一个字段同列
+  # （都是 2），拿 2 当基准的话 `tokcol > ind` 永远不成立，
+  # 一个字段都读不到 —— 结构体静默变成空的，后面字段访问全报「没有字段」。
+  @ ind int = l.tokcol
+  ! lx_next(l)
+  ? !(l.kind == 2)
+    ! fail("':' 后面要跟结构体名")
+    ^ 1
+  @ sth int = str.hash(l.name)
+  ! lx_next(l)
+  @ off int = 0
+  ~ l.kind != 0 and l.tokcol > ind and g_err == 0
+    ? !(l.kind == 2)
+      ! fail("结构体字段要写成「字段名 类型」")
+      ^ 1
+    @ fh int = str.hash(l.name)
+    ! lx_next(l)
+    ? l.kind == 2
+      ! lx_next(l)
+    ! st_add(sth, fh, off)
+    $ off = off + 8
+  ^ 0
+
+# ══ 词法 ══════════════════════════════════════════════════════════════
+# kind: 0=末尾 1=整数 2=名字 3=符号
+
+: Lx
+  src str
+  pos int
+  kind int
+  num int
+  sym int
+  name str
+  line int
+  col int
+  tokcol int
+  tokbol int
+  adj int
+  bol int
+  tstart int
+  pend int
+
+# ── 顶层全局变量 ──────────────────────────────────────────────────────
+#
+# 访问方式：movz/movk 把绝对地址装进 x1，再 ldr/str。五条指令换一个
+# 「不用重定位、地址在解析期就定死」的简单世界。等做 PIC 时再换
+# adrp + ldr —— 那时地址要在链接期算，现在是自举，先要能跑。
+#
+# 未初始化的全局落 .bss（memsz > filesz，内核零填充）。
+
+= glob_addr(name str) int
+  @ h int = str.hash(name)
+  @ i int = list.len(g_globhash) - 1
+  ~ i >= 0
+    ? list.get(g_globhash, i) == h
+      ^ list.get(g_globaddr, i)
+    $ i = i - 1
+  ^ 0 - 1
+
+= glob_type(name str) int
+  @ h int = str.hash(name)
+  @ i int = list.len(g_globhash) - 1
+  ~ i >= 0
+    ? list.get(g_globhash, i) == h
+      ^ list.get(g_globtype, i)
+    $ i = i - 1
+  ^ 0
+
+= glob_add(name str, tname str) int
+  @ off int = bytes.len(g_globdata)
+  @ addr int = DATA_VA + off
+  ! list.push(g_globhash, str.hash(name))
+  ! list.push(g_globaddr, addr)
+  ! list.push(g_globtype, str.hash(tname))
+  * k in 0..8                   # 先占 8 字节；有初值时下面会覆写
+    ! bytes.put(g_globdata, 0)
+  ^ addr
+
+= glob_set(addr int, v int)
+  @ off int = addr - DATA_VA
+  $ g_globdata.d[off] = cast(byte, v & 255)
+  $ g_globdata.d[off + 1] = cast(byte, (v >> 8) & 255)
+  $ g_globdata.d[off + 2] = cast(byte, (v >> 16) & 255)
+  $ g_globdata.d[off + 3] = cast(byte, (v >> 24) & 255)
+  $ g_globdata.d[off + 4] = cast(byte, (v >> 32) & 255)
+  $ g_globdata.d[off + 5] = cast(byte, (v >> 40) & 255)
+  $ g_globdata.d[off + 6] = cast(byte, (v >> 48) & 255)
+  $ g_globdata.d[off + 7] = cast(byte, (v >> 56) & 255)
+
+# 全局变量的初值只认**常量**：整数（可带一元负号）、true/false/null、
+# 以及它们的加减。要跑函数才有值的那种，等模块链接做完再说。
+= read_const(l *Lx) int
+  @ v int = 0
+  ? l.kind == 2 and l.name == "true"
+    $ v = 1
+    ! lx_next(l)
+    ^ v
+  ? l.kind == 2 and (l.name == "false" or l.name == "null")
+    ! lx_next(l)
+    ^ 0
+  @ sign int = 1
+  ? at_sym(l, 45)
+    $ sign = 0 - 1
+    ! lx_next(l)
+  ? !(l.kind == 1)
+    ! fail("全局变量的初值这一版只认常量（整数、true/false/null）")
+    ^ 1
+  $ v = sign * l.num
+  ! lx_next(l)
+  ~ at_sym(l, 43) or at_sym(l, 45)
+    @ op int = l.sym
+    ! lx_next(l)
+    @ s2 int = 1
+    ? at_sym(l, 45)
+      $ s2 = 0 - 1
+      ! lx_next(l)
+    ? !(l.kind == 1)
+      ! fail("全局变量的初值这一版只认常量（整数、true/false/null）")
+      ^ 1
+    ? op == 43
+      $ v = v + s2 * l.num
+    \
+      $ v = v - s2 * l.num
+    ! lx_next(l)
+  ^ v
+
+= lx_new(src str) *Lx
+  @ l *Lx = mem.alloc(sizeof(Lx))
+  $ l.src = src
+  $ l.pos = 0
+  $ l.kind = 0
+  $ l.num = 0
+  $ l.sym = 0
+  $ l.name = ""
+  $ l.line = 1
+  $ l.col = 0
+  $ l.tokcol = 0
+  $ l.tokbol = 1
+  $ l.adj = 0
+  $ l.bol = 1
+  $ l.tstart = 0
+  $ l.pend = 0
+  ^ l
+
+= lx_peek(l *Lx) int
+  ? l.pos >= l.src.len
+    ^ 0
+  ^ cast(int, l.src.data[l.pos])
+
+= lx_at(l *Lx, off int) int
+  @ p int = l.pos + off
+  ? p >= l.src.len
+    ^ 0
+  ^ cast(int, l.src.data[p])
+
+= lx_digit(c int) bool
+  ^ c >= 48 and c <= 57
+
+= lx_alpha(c int) bool
+  ^ (c >= 97 and c <= 122) or (c >= 65 and c <= 90) or c >= 128 or c == 95
+
+= lx_next(l *Lx)
+  ~ true
+    @ c int = lx_peek(l)
+    ? c == 0
+      ~ (跳出)
+    ? c == 35
+      ~ lx_peek(l) != 0 and lx_peek(l) != 10
+        $ l.pos = l.pos + 1
+    \ c == 10
+      $ l.line = l.line + 1
+      $ l.col = 0
+      $ l.bol = 1
+      $ l.pos = l.pos + 1
+    \ c == 32 or c == 9 or c == 13
+      $ l.col = l.col + 1
+      $ l.pos = l.pos + 1
+    \
+      ~ (跳出)
+
+  $ l.tstart = l.pos
+  $ l.tokcol = l.col            # 记「起始」列：缩进比较靠它，不能用结束列
+  $ l.tokbol = l.bol            # 同理，行首标志也要定格在本 token 上
+  ? l.tstart == l.pend
+    $ l.adj = 1
+  \
+    $ l.adj = 0
+  @ c int = lx_peek(l)
+  ? c == 0
+    $ l.kind = 0
+    $ l.bol = 0
+    ^ 0
+  ? lx_digit(c)
+    @ v int = 0
+    ~ lx_digit(lx_peek(l))
+      $ v = v * 10 + (lx_peek(l) - 48)
+      $ l.pos = l.pos + 1
+    $ l.kind = 1
+    $ l.num = v
+  \ lx_alpha(c)
+    @ s int = l.pos
+    ~ lx_alpha(lx_peek(l)) or lx_digit(lx_peek(l))
+      $ l.pos = l.pos + 1
+    $ l.kind = 2
+    $ l.name = str.slice(l.src, s, l.pos)
+  \
+    $ l.kind = 3
+    $ l.sym = c
+    $ l.pos = l.pos + 1
+  $ l.col = l.col + (l.pos - l.tstart)
+  $ l.pend = l.pos              # 下一个 token 靠它判断「紧挨着」
+  $ l.bol = 0
+
+# 两个 token 是否紧挨着（用来认 <= >= == != 这种双字符运算符）
+= lx_adjacent(l *Lx) bool
+  ^ l.adj == 1
+
+= take(l *Lx) int
+  @ k int = l.sym
+  ! lx_next(l)
+  ^ k
+
+= take2(l *Lx, c1 int, mid int, c2 int) int
+  ? l.kind == 3 and l.sym == c1 and lx_adjacent(l)
+    ! lx_next(l)
+    ? l.kind == 3 and l.sym == mid and lx_adjacent(l)
+      ! lx_next(l)
+      ^ c2
+  ^ c1
+
+# ══ 语法 + 代码生成 ═══════════════════════════════════════════════════
+
+= fail(msg str)
+  ? g_err == 0
+    ! io.println(msg)
+  $ g_err = 1
+
+= at_sym(l *Lx, c int) bool
+  ^ l.kind == 3 and l.sym == c
+
+# ── 表达式：累加器 x0 ─────────────────────────────────────────────────
+
+= parse_expr(l *Lx)
+  ! parse_cmp(l)
+  ^ 0
+
+# 比较是一级运算，结果是 0/1 —— 翎的 bool 就装在同一个 64 位字里。
+#
+# 早先把比较只放在 gen_cond 里，于是 `^ x > 0` 这种「把比较当返回值」的
+# 写法会把 `> 0` 落在原地，被当成下一条语句 → 报「看不懂的语句」。
+# 表面症状是「函数体后面有空行就崩」，其实和空行没关系。
+# 编译器自己源码里 `^ c >= 48 and c <= 57` 也是这种写法。
+#
+# 比较不可左结合（`a < b < c` 没有意义），所以右操作数只到算术层。
+# ── 比较 ──────────────────────────────────────────────────────────────
+#
+# 这一段被反复改坏过好几次，每次错法不同，根子却是同一个：
+# 引线形式里 ? 和反斜杠构成一条 if/else 链，写错一格就静默走另一条路。
+# 三个真实的坑：
+#
+#   1) 相邻性判早了 —— 在消费比较符之前判 lx_adjacent，而 `a == b` 里
+#      `a` 和第一个等号之间有空格，恒为假。等号只被吃掉一个，第二个留在
+#      原地被当成下一条语句，报「看不懂的语句」。
+#   2) 消费写进了 ? 块里 —— 条件为假时不执行，比较符本体留在原地。
+#   3) 注释里出现裸的反斜杠，会被当成 else 续行，把后面的代码结构搅乱。
+#
+# 所以这里刻意用笨办法：**只读不消费，算完 op 一次性消费**，中间量全摆
+# 在明面上，不依赖任何嵌套 if 的执行顺序。op 也不走 if 链，用两张平表
+# 按「符号类别 + 有没有第二个等号」直接查出来。
+#
+# op: 0=EQ 1=NE 10=GE 11=LT 12=GT 13=LE
+= parse_cmp(l *Lx) int
+  ! parse_add(l)
+  @ c int = l.sym
+  @ kind int = 0                      # 0=不是比较 1='<' 2='>' 3='!' 4='='
+  @ op int = 0
+
+  ? l.kind == 3 and c == 60
+    $ kind = 1
+  ? l.kind == 3 and c == 62
+    $ kind = 2
+  ? l.kind == 3 and c == 33
+    $ kind = 3
+  # 行首的等号是**函数定义 / 结构体声明**的开头，不属于表达式。
+  # `^ 0` 之后下一行若是 `= main() int`，那个等号就会被这里当成
+  # `==` 的头 —— 于是报「表达式里出现单个等号」。
+  # tokbol 记的正是「这个记号是否在行首」。
+  ? l.kind == 3 and c == 61 and l.tokbol == 0
+    $ kind = 4
+
+  ? kind == 0
+    ^ 0
+
+  # 单独的等号是**赋值号**（`= main(...)` 开头的那个、`$ x = 1` 里的那个），
+  # 不是比较。这个判断必须在消费之前做：一旦先 lx_next 掉，
+  # 上层拿到的记号就错位了，后面整份文件都会报「看不懂的语句」。
+  # 表达式上下文里，等号只可能是 `==` 的头 —— 赋值是**语句**，
+  # 由 st_assign 单独处理，不会走到这里。所以不必区分：
+  # 看到等号就当 `==` 的第一个，前进后确认第二个也是等号。
+  #
+  # 早先试图用 lx_adjacent 区分 `==` 和赋值号，两次都错：
+  # 第一次在消费**前**判（`1 == 2` 的 `1` 和等号之间有空格，恒为假）；
+  # 第二次改成保存/回退词法状态，可 lx 有 15 个字段，回退必然漏。
+  # 表达式里不存在裸等号，这条规则本身就是对的。
+  @ has_eq int = 0
+  @ hit int = 1
+  # 「<」和「>」的后继可能是「=」；「=」的后继必须还是「=」；
+  # 「!」的后继无所谓（!= 本来就是两个字符）。
+  ? kind == 4
+    # `==` 的两个等号要一起吃掉：先看第二个在不在
+    ! lx_next(l)
+    $ hit = 0
+    ? at_sym(l, 61) and lx_adjacent(l)
+      $ has_eq = 1
+      $ hit = 1
+    ? hit == 0
+      ! fail("表达式里出现单个等号：赋值是语句，不是表达式的一部分")
+      ^ 1
+    ! lx_next(l)
+  ? kind == 1 or kind == 2 or kind == 3
+    ! lx_next(l)                        # 消费比较符本体
+    ? at_sym(l, 61) and lx_adjacent(l)
+      $ has_eq = 1
+      ! lx_next(l)
+
+  # 查表：kind × has_eq
+  ? kind == 1 and has_eq == 0
+    $ op = 11
+  ? kind == 1 and has_eq == 1
+    $ op = 13
+  ? kind == 2 and has_eq == 0
+    $ op = 12
+  ? kind == 2 and has_eq == 1
+    $ op = 10
+  ? kind == 3
+    $ op = 1
+  ? kind == 4
+    $ op = 0
+
+  ! cmp_tail(l, op)
+  ^ 0
+
+# 比较的右操作数：只到算术层（比较不可左结合），结果算出 0/1 放 x0。
+= cmp_tail(l *Lx, op int) int
+  ! tmp_push()
+  ! parse_add(l)
+  ! binary_ready()                     # x0=左, x1=右
+  ! emit(enc_cmp_left())               # cmp x0, x1 → 「左 cmp 右」
+  ! emit(enc_cset(op))                 # 标志位 → 0/1
+  ^ 0
+
+# 二元运算统一约定：**x0 = 左操作数，x1 = 右操作数**。
+#
+# 早先用 x2 做中转（算右→mov x2,x0→…），嵌套表达式直接崩：外层的中间值
+# 还压在栈上等着，内层就把 x0/x1/x2 全换了。x2 不是「随便借的临时寄存器」。
+#
+# 正确做法是让栈去做中转，不用任何额外寄存器：
+#   算左 → push；算右 → x0；push 右；pop x1 得右；pop x0 得左
+# 两层栈严格配对，嵌套多深都不会互相踩。
+= binary_ready()
+  ! tmp_push()             # 右值也压栈
+  ! tmp_pop(1)             # x1 = 右
+  ! tmp_pop(0)             # x0 = 左
+
+= parse_add(l *Lx)
+  ! parse_mul(l)
+  ~ true
+    ? l.kind == 3 and (l.sym == 43 or l.sym == 45)
+      @ op int = l.sym
+      ! lx_next(l)
+      ! tmp_push()
+      ! parse_mul(l)
+      ! binary_ready()
+      ? op == 43
+        ! emit(enc_add_x0_x1_x0())    # x0 = 左 + 右
+      \
+        ! emit(enc_sub_left())         # x0 = 左 - 右
+    \
+      ~ (跳出)
+
+= parse_mul(l *Lx)
+  ! parse_unary(l)
+  ~ true
+    ? l.kind == 3 and (l.sym == 42 or l.sym == 47 or l.sym == 37)
+      @ op int = l.sym
+      ! lx_next(l)
+      ! tmp_push()
+      ! parse_unary(l)
+      ! binary_ready()
+      ? op == 42
+        ! emit(enc_mul_x0_x1_x0())
+      \ op == 47
+        ! emit(enc_div_left())         # x0 = 左 ÷ 右
+      \
+        # % 不能交换：x2 = 左 ÷ 右，再 msub 出 左 - (左÷右)*右
+        ! emit(enc_sdiv_x2_x0_x1())
+        ! emit(enc_msub_mod())
+    \
+      ~ (跳出)
+
+= parse_unary(l *Lx)
+  ? l.kind == 3 and l.sym == 45
+    ! lx_next(l)
+    ! parse_unary(l)
+    ! emit(enc_neg_x0())
+    ^ 0
+  ! parse_atom(l)
+
+= parse_atom(l *Lx)
+  # 字符串字面量：把 UTF-8 原字节放在当前 ELF 的尾部，x0 接收其地址。
+  # 这里固定发四条 mov 指令，保证数据地址在发码前就能准确计算。
+  ? at_sym(l, 34)
+    # 当前 token 就是开头那个引号，l.pos 已经指着引号**后面**的第一个字节。
+    # 所以内容就从这里按字节扫到下一个引号为止。
+    # 不能先 lx_next：那一步会把 "abc" 当成标识符整段吃掉，等回到这里再取
+    # start 就已经在内容之后，切片恒为空串 —— 症状是产物里一个字符串字节都没有
+    # （编译不报错，运行时读到空串）。
+    @ start int = l.pos
+    @ q int = start
+    ~ q < l.src.len and cast(int, l.src.data[q]) != 34
+      $ q = q + 1
+    ? q >= l.src.len
+      ! fail("字符串没有闭合")
+      ^ 1
+    @ s str = str.slice(l.src, start, q)
+    ! list.push(g_str_pos, pc())
+    ! list.push(g_str_off, bytes.len(g_data))
+    ! emit(enc_movz(0, 0))
+    ! emit(enc_movk(0, 0, 16))
+    ! emit(enc_movk(0, 0, 32))
+    ! emit(enc_movk(0, 0, 48))
+    ! bytes.put_str(g_data, s)
+    ! bytes.put(g_data, 0)
+    $ l.pos = q + 1
+    $ l.pend = q + 1
+    ! lx_next(l)
+    ^ 0
+  ? l.kind == 1
+    ! enc_imm64(0, l.num)
+    ! lx_next(l)
+    ^ 0
+  # `null` 是 0，只是为了让指针类型的初始化读起来清楚。
+  # 不认它的话 `@ p *P = null` 报「没有声明过」—— 宿主是认的。
+  # `true` / `false` 同理，各是 1 / 0。
+  ? l.kind == 2 and l.name == "null"
+    ! enc_imm64(0, 0)
+    ! lx_next(l)
+    ^ 0
+  ? l.kind == 2 and l.name == "true"
+    ! enc_imm64(0, 1)
+    ! lx_next(l)
+    ^ 0
+  ? l.kind == 2 and l.name == "false"
+    ! enc_imm64(0, 0)
+    ! lx_next(l)
+    ^ 0
+  ? l.kind == 2
+    @ name str = l.name
+    ! lx_next(l)
+    # `名字.什么` 有两种可能，看 '.' 后面是不是 '('：
+    #   模块.函数(...)  → 库函数调用
+    #   变量.字段       → 结构体字段
+    #
+    # 这两条路径必须写在一个分支里。分成两个 `? at_sym(l, 46)` 时，
+    # 第一个分支若不匹配就整个掉出去，第二个永远轮不到 ——
+    # 而「不匹配」在最常见的情况（字段访问）里恰好就发生。
+    ? at_sym(l, 46) and l.tokbol == 0
+      ! lx_next(l)
+      ? !(l.kind == 2)
+        ! fail("'.' 后面要跟名字")
+        ^ 1
+      @ dotted str = l.name
+      ! lx_next(l)
+      ? at_sym(l, 40)
+        # 库函数。`> 引入` 还不真链接，机器码是宿主编进来的，
+        # 所以按**裸名**查函数表 —— 被编译的源码里没有库函数定义，不会撞。
+        ! gen_call(l, dotted)
+        ^ 0
+      # 不是调用 → 结构体字段。字段归哪个结构体，由**基址变量的类型**决定
+      #（`@ p *P` → 查 P）。不能拿「最近声明的结构体」当上下文：
+      # 不同结构体可以有同名字段。
+      @ base_type int = var_type(name)
+      ? base_type == 0
+        $ base_type = glob_type(name)
+      ? base_type == 0
+        ! fail("'" + name + "' 声明时没写类型，不知道 " + dotted + " 属于哪个结构体")
+        ^ 1
+      @ off int = st_lookup(base_type, str.hash(dotted))
+      ? off < 0
+        ! fail("这个结构体里没有字段 '" + dotted + "'")
+        ^ 1
+      @ slot int = var_slot(name)
+      ? slot < 0
+        @ ga int = glob_addr(name)
+        ? ga < 0
+          ! fail("'" + name + "' 没有声明过")
+          ^ 1
+        ! enc_imm64(1, ga)
+      \
+        ! ldr_slot(1, slot)          # x1 = 基址
+      ! emit(enc_ldr_field(off))     # x0 = *(x1 + 字段偏移)
+      ^ 0
+    # `名字(...)` 是函数调用
+    ? at_sym(l, 40)
+      ! gen_call(l, name)
+      ^ 0
+    @ slot int = var_slot(name)
+    ? slot < 0
+      # 局部没有 → 查顶层全局
+      @ ga int = glob_addr(name)
+      ? ga < 0
+        ! fail("'" + name + "' 没有声明过")
+        ^ 1
+      ! enc_imm64(1, ga)
+      ! emit(enc_ldr_x1())
+      ^ 0
+    ! load_slot(slot)
+    ^ 0
+  ? at_sym(l, 40)
+    ! lx_next(l)
+    ! parse_expr(l)
+    ? at_sym(l, 41)
+      ! lx_next(l)
+      ^ 0
+    ! fail("括号没有闭合")
+    ^ 1
+  ! fail(str.cat3("第 ", str.num(l.line), " 行：表达式里出现了看不懂的东西"))
+  ^ 1
+
+# ── 函数调用 ──────────────────────────────────────────────────────────
+
+= fn_index(name str) int
+  @ h int = str.hash(name)
+  @ i int = 0
+  ~ i < list.len(g_fnhash)
+    ? list.get(g_fnhash, i) == h
+      ^ i
+    $ i = i + 1
+  ^ 0 - 1
+
+# 解析调用实参：全部压栈，按实际个数回填寄存器。
+#
+# 早先靠 `nargs` 预知实参个数再解析 —— 那只对「本文件里定义过的函数」
+# 成立。库函数（`list.push` 这些）的定义在 rt/ 里，`> 引入` 还没真链接，
+# 源码里根本没有它们的声明，无从预知。改成「先全解析、边解析边数」，
+# 对两边都成立。
+#
+# 已知函数：额外校验实参数目，防止传错。
+# 未知函数：按实际数目放寄存器，链接期再去补地址。
+= parse_args(l *Lx) int
+  @ n int = 0
+  ? at_sym(l, 41)
+    ! lx_next(l)
+    ^ 0
+  # 第一个实参
+  ! parse_expr(l)
+  ! tmp_push()
+  $ n = n + 1
+  # 后续实参：看到逗号继续，看到右括号停
+  ~ at_sym(l, 44) and l.kind != 0
+    ! lx_next(l)
+    ? at_sym(l, 41)
+      ~ (跳出)
+    ! parse_expr(l)
+    ! tmp_push()
+    $ n = n + 1
+  ? !at_sym(l, 41)
+    ! fail("函数调用的括号没闭合")
+    ^ 1
+  ! lx_next(l)
+  ^ n
+
+# 把 n 个压好的实参放回 x0..xn-1（第一个实参进 x0）
+= place_args(n int)
+  @ j int = n
+  ~ j > 0
+    $ j = j - 1
+    ! tmp_pop(j)
+
+= gen_call(l *Lx, name str) int
+  @ fi int = fn_index(name)
+  ! lx_next(l)
+  @ n int = parse_args(l)
+  ? fi >= 0
+    @ want int = list.get(g_fnnargs, fi)
+    ? n != want
+      ! fail("'" + name + "' 要 " + str.num(want) + " 个参数，调用时给了 " + str.num(n) + " 个")
+      ^ 1
+  \ n > 4
+    ! fail("'" + name + "' 给了 " + str.num(n) + " 个参数，超过 4 个（寄存器不够）")
+    ^ 1
+  ! place_args(n)
+  @ p int = pc()
+  ! emit(0x94000000)
+  ! list.push(g_call_pos, p)
+  ! list.push(g_call_fn, fi)
+  ^ 0
+
+# ── 条件：算完留下标志位 ──────────────────────────────────────────────
+
+# ── 布尔表达式：结果放 x0（0 假 / 1 真）──────────────────────────────
+#
+# 早先的协议是「返回条件码、靠标志位」，只能表达**单个**比较。
+# `and` / `or` 在那个协议里根本写不出来 —— 而编译器自己的源码里用了
+# 33 处，回归用例却一条都没覆盖，于是这条路径长期是坏的：
+# `? a > 1 and b > 2` 报的是「看不懂的语句」。
+#
+# 改成产出 0/1，and/or 就是两个 0/1 的组合。短路必须用分支实现：
+# 右操作数可能有副作用（`p != null and p[0] == 1`），不能两边都算。
+#
+# 层次：or 比 and 松，所以 gen_bool_or 的两端各自是一个 and 表达式。
+= gen_cond(l *Lx) int
+  ! gen_bool_or(l)
+  ^ 0
+
+= gen_bool_or(l *Lx)
+  ! gen_bool_and(l)
+  ~ at_kw(l, "or")
+    ! lx_next(l)
+    @ lshort int = new_label()
+    @ lend int = new_label()
+    ! emit(enc_cmp_x0_zero())
+    ! jmp_cond(lshort, 1)              # 左真 → 短路，or 的结果就是真
+    ! gen_bool_and(l)
+    ! jmp(lend)
+    ! place(lshort)
+    ! emit(enc_movz(0, 1))
+    ! place(lend)
+  ^ 0
+
+= gen_bool_and(l *Lx)
+  ! gen_bool_atom(l)
+  ~ at_kw(l, "and")
+    ! lx_next(l)
+    @ lshort int = new_label()
+    @ lend int = new_label()
+    ! emit(enc_cmp_x0_zero())
+    ! jmp_cond(lshort, 0)              # 左假 → 短路，and 的结果就是假
+    ! gen_bool_atom(l)
+    ! jmp(lend)
+    ! place(lshort)
+    ! emit(enc_movz(0, 0))
+    ! place(lend)
+  ^ 0
+
+= at_kw(l *Lx, kw str) bool
+  ^ l.kind == 2 and l.name == kw
+
+# 单个布尔项：括号里的布尔式 / not / 比较式 / 任意值
+= gen_bool_atom(l *Lx) int
+  ? at_kw(l, "not")
+    ! lx_next(l)
+    ! gen_bool_atom(l)
+    ! emit(enc_cmp_x0_zero())
+    ! emit(enc_cset(0))                # == 0 → 1
+    ^ 0
+  # 布尔括号才走这里。`(1 == 2)` 里没有 and/or，交给 parse_expr 就够 ——
+  # parse_cmp 会把比较算成 0/1，正好就是 bool。
+  ? at_sym(l, 40) and paren_is_bool(l)
+    ! lx_next(l)
+    ! gen_bool_or(l)
+    ? !at_sym(l, 41)
+      ! fail("布尔表达式的括号没闭合")
+      ^ 1
+    ! lx_next(l)
+    ^ 0
+  # 其它一律交给 parse_expr：比较已经在里面算成 0/1 了
+  ! parse_expr(l)
+  ^ 0
+
+# 源码里从 i 处开始是不是完整的单词 w（前后都不是字母数字）。
+# 不查边界的话 "or" 会命中 "for"、"more"，把普通名字误判成运算符。
+= is_word_at(s str, i int, w str) bool
+  ? i < 0 or w.len == 0 or i + w.len > s.len
+    ^ false
+  @ k int = 0
+  ~ k < w.len
+    ? cast(int, s.data[i + k]) != cast(int, w.data[k])
+      ^ false
+    $ k = k + 1
+  ? i > 0
+    ? lx_alpha(cast(int, s.data[i - 1]))
+      ^ false
+  ? i + w.len < s.len
+    ? lx_alpha(cast(int, s.data[i + w.len]))
+      ^ false
+  ^ true
+
+# l 现在指着 '('，l.pos 就在它后面。扫到配对的 ')'，看**顶层**
+# （不在别的括号里）有没有 and / or —— 有就是布尔括号。
+#
+# 为什么必须前瞻：`(2+3)*6` 和 `(a and b)` 前三个字符一模一样。
+# 走错分支的话，`(2+3)*6` 会被当成布尔式求值，18 变成 1（真），
+# 后面再接 `*6` 就成了语法错误。字符串字面量里的 and/or 要跳过。
+= paren_is_bool(l *Lx) bool
+  @ i int = l.pos
+  @ depth int = 1
+  @ found bool = false
+  ~ i < l.src.len and depth > 0
+    @ ch int = cast(int, l.src.data[i])
+    ? ch == 34                          # 字符串字面量，跳到收尾的引号
+      $ i = i + 1
+      ~ i < l.src.len and l.src.data[i] != 34
+        $ i = i + 1
+      $ i = i + 1
+    \ ch == 35                          # 行注释：跳到行尾
+      $ i = i + 1
+      ~ i < l.src.len and l.src.data[i] != 10
+        $ i = i + 1
+    \ ch == 40
+      $ depth = depth + 1
+      $ i = i + 1
+    \ ch == 41
+      $ depth = depth - 1
+      $ i = i + 1
+    \ is_word_at(l.src, i, "and")
+      $ found = true
+      $ i = i + 3
+    \ is_word_at(l.src, i, "or")
+      $ found = true
+      $ i = i + 2
+    \
+      $ i = i + 1
+  ^ found
+
+# ── 语句 ──────────────────────────────────────────────────────────────
+
+= parse_block(l *Lx, parent_col int) int
+  ~ l.kind != 0 and g_err == 0
+    ? l.tokcol <= parent_col
+      ~ (跳出)
+    ! parse_stmt(l)
+  ^ 0
+
+= parse_stmt(l *Lx) int
+  @ ind int = l.tokcol
+  @ sym int = l.sym
+
+  ? sym == 64
+    ^ st_decl(l, ind)
+  ? sym == 36
+    ^ st_assign(l, ind)
+  ? sym == 33
+    ! lx_next(l)
+    ! parse_expr(l)
+    ^ 0
+  ? sym == 94
+    ^ st_return(l, ind)
+  ? sym == 63
+    ^ st_if(l, ind)
+  ? sym == 126
+    ^ st_while(l, ind)
+  ! fail(str.cat3("第 ", str.num(l.line), " 行：看不懂的语句（要用行首标记 @ $ ! ^ ? ~）"))
+  ^ 1
+
+= st_decl(l *Lx, ind int) int
+  ! lx_next(l)
+  ? !(l.kind == 2)
+    ! fail("'@' 后面要跟变量名")
+    ^ 1
+  @ name str = l.name
+  ! lx_next(l)
+  @ tname str = ""
+  ? at_sym(l, 42)                  # 指针类型 `*P`：'*' 是独立记号
+    ! lx_next(l)
+    ? l.kind == 2
+      $ tname = l.name
+      ! lx_next(l)
+  \ l.kind == 2
+    $ tname = l.name
+    ! lx_next(l)
+  @ slot int = new_slot_ht(str.hash(name), str.hash(tname))
+  ? at_sym(l, 61) and l.tokbol == 0
+    ! lx_next(l)
+    ! parse_expr(l)
+    ! store_slot(slot)
+  ^ 0
+
+= st_assign(l *Lx, ind int) int
+  ! lx_next(l)
+  ? !(l.kind == 2)
+    ! fail("'$' 后面要跟变量名")
+    ^ 1
+  @ name str = l.name
+  @ slot int = var_slot(name)
+  @ gaddr int = 0 - 1
+  ? slot < 0
+    $ gaddr = glob_addr(name)
+    ? gaddr < 0
+      ! fail("'" + name + "' 没有声明过，不能赋值")
+      ^ 1
+  ! lx_next(l)
+
+  # 字段赋值 `$ p.字段 = 表达式`。
+  # 先把字段的基址和偏移记下来，**值算完后再写** —— enc_str_field 的
+  # 基址寄存器是 x1，若先把基址塞进 x1，算表达式时会被覆盖掉。
+  @ off int = 0 - 1
+  ? at_sym(l, 46) and l.tokbol == 0 and l.kind != 0
+    ! lx_next(l)
+    ? !(l.kind == 2)
+      ! fail(str.cat3("'.' 后面要跟字段名（看到 '", name, ".'）"))
+      ^ 1
+    @ fname2 str = l.name
+    @ base_type int = var_type(name)
+    ? base_type == 0
+      $ base_type = glob_type(name)
+    ? base_type == 0
+      ! fail("'" + name + "' 声明时没写类型，不知道 " + fname2 + " 属于哪个结构体")
+      ^ 1
+    $ off = st_lookup(base_type, str.hash(fname2))
+    ? off < 0
+      ! fail(str.cat3("这个结构体里没有字段 '", fname2, "'"))
+      ^ 1
+    ! lx_next(l)
+
+  ? !(at_sym(l, 61) and l.tokbol == 0)
+    ! fail("'$' 赋值缺 '='（赋值号要和变量名在同一行）")
+    ^ 1
+  ! lx_next(l)
+  ! parse_expr(l)
+  ? off < 0
+    ? gaddr < 0
+      ! store_slot(slot)
+    \
+      ! enc_imm64(1, gaddr)
+      ! emit(enc_str_x1())
+  \
+    # 字段赋值：基址可能来自局部，也可能来自全局
+    ? gaddr < 0
+      ! ldr_slot(1, slot)
+    \
+      ! enc_imm64(1, gaddr)
+    ! emit(enc_str_field(off))   # *(x1+off) = x0
+  ^ 0
+
+= st_return(l *Lx, ind int) int
+  ! lx_next(l)
+  # 返回值可以和 ^ 同行，也可以换行写在更深处（缩进 > 本语句的缩进）。
+  # 早先只认同行，换行时表达式被**静默跳过** —— 生成的代码里 `^ x` 变成
+  # 什么都不做，程序安静地返回上一个 x0。这比报错难查得多。
+  ? l.kind != 0 and (l.tokbol == 0 or l.tokcol > ind)
+    ! parse_expr(l)
+  ! jmp(g_ret_lab)
+  ^ 0
+
+= st_if(l *Lx, ind int) int
+  ! lx_next(l)
+  @ lab_end int = new_label()
+  ~ true
+    @ rc int = gen_cond(l)
+    ? g_err != 0
+      ^ 1
+    @ lab_next int = new_label()
+    ! emit(enc_cmp_x0_zero())          # gen_cond 留的是 0/1：x0==0 即假
+    ! jmp_cond(lab_next, 0)            # 假 → 跳去 else / 下一段
+    ! parse_block(l, ind)
+    ! jmp(lab_end)
+    ! place(lab_next)
+    ? l.tokcol == ind and at_sym(l, 92)
+      ! lx_next(l)
+      ? l.tokbol != 0
+        ! parse_block(l, ind)
+        ~ (跳出)
+      \
+        ~ (继续)
+    \
+      ~ (跳出)
+  ! place(lab_end)
+  ^ 0
+
+= st_while(l *Lx, ind int) int
+  ! lx_next(l)
+  ? at_sym(l, 40)
+    ! lx_next(l)
+    @ wname str = ""
+    ? l.kind == 2
+      $ wname = l.name
+    ! lx_next(l)
+    ? !at_sym(l, 41)
+      ! fail("循环括号里要写 跳出 或 继续")
+      ^ 1
+    ! lx_next(l)
+    ? loop_depth() == 0
+      ! fail("跳出/继续 不在循环里")
+      ^ 1
+    ? wname == "跳出" or wname == "break"
+      ! jmp(loop_out())
+      ^ 0
+    ? wname == "继续" or wname == "continue"
+      ! jmp(loop_top())
+      ^ 0
+    ! fail(str.cat3("循环括号里只能写 跳出 / 继续，看到 '", wname, "'"))
+    ^ 1
+  @ lab_top int = new_label()
+  ! place(lab_top)
+  @ rc int = gen_cond(l)
+  ? g_err != 0
+    ^ 1
+  @ lab_out int = new_label()
+  ! emit(enc_cmp_x0_zero())            # 同上：0/1 落 x0，x0==0 即退出
+  ! jmp_cond(lab_out, 0)
+  ! push_loop(lab_top, lab_out)
+  ! parse_block(l, ind)
+  ! pop_loop()
+  ! jmp(lab_top)
+  ! place(lab_out)
+  ^ 0
+
+# ── 函数 ──────────────────────────────────────────────────────────────
+
+= parse_fn(l *Lx) int
+  ! lx_next(l)
+  ? !(l.kind == 2)
+    ! fail("'=' 后面要跟函数名")
+    ^ 1
+  @ fname str = l.name
+  ! lx_next(l)
+  @ pnames *list.List = list.new(4)
+  @ ptypes *list.List = list.new(4)
+  @ nargs int = 0
+  ? at_sym(l, 40)
+    ! lx_next(l)
+    ~ !at_sym(l, 41) and l.kind != 0
+      ? !(l.kind == 2)
+        ! fail("参数要写成「名字 类型」")
+        ^ 1
+      @ pname str = l.name
+      ! lx_next(l)
+      # 类型标注：`*P` 是两个记号（`*` 加 `P`），`int` 是一个。
+      # 只做「有没有类型」这件事的判断，不真做类型检查。
+      @ ptype str = ""
+      ? at_sym(l, 42)
+        ! lx_next(l)
+        ? l.kind == 2
+          $ ptype = l.name
+          ! lx_next(l)
+      \ l.kind == 2
+        $ ptype = l.name
+        ! lx_next(l)
+      ! list.push(pnames, str.hash(pname))
+      ! list.push(ptypes, str.hash(ptype))    # 参数也要记类型，函数体里才有字段表可查
+      $ nargs = nargs + 1
+      ? at_sym(l, 44)
+        ! lx_next(l)
+    ? !at_sym(l, 41)
+      ! fail("参数表没有闭合")
+      ^ 1
+    ! lx_next(l)
+  ? l.kind == 2
+    ! lx_next(l)
+
+  # 先登记入口（前向调用也能回填），再生成
+  ! list.push(g_fnhash, str.hash(fname))
+  ! list.push(g_fnnargs, nargs)
+  ! list.push(g_fnaddr, pc())
+
+  # 清空符号表：槽位是「每个函数一份」的，不清的话上个函数的名字会漏进来
+  $ g_nslot = 0
+  $ g_tmpsz = 0
+  $ g_tmpmax = 0
+  ! list.clear(g_vhash)
+  ! list.clear(g_vslot)
+  ! list.clear(g_vtype)
+  ! list.clear(g_loop_top)
+  ! list.clear(g_loop_out)
+
+  # 序言：开帧 → 保存现场 → 立帧指针。
+  # 顺序不能换：槽都以 x29 为基址，x29 必须在 sub sp 之后、stp 之后设定。
+  # 帧大小此刻还不知道（函数体还没解析），先占位，解析完由 fix_frame 回填。
+  ! list.push(g_subsp_at, pc())
+  ! list.push(g_subsp_cnt, 0)
+  ! emit(0xD10003FF)                     # sub sp, sp, #0（占位，fix_frame 回填）
+  ! emit(0xA90003E0)                     # stp x29, x30（占位，fix_frame 回填偏移）
+  ! emit(enc_mov_x29_sp())
+
+  # 参数：进函数时在 x0..x3，落进各自的槽位
+  @ i int = 0
+  ~ i < nargs
+    @ s int = new_slot_ht(list.get(pnames, i), list.get(ptypes, i))
+    ? i < 4
+      ! str_slot(i, s)
+    $ i = i + 1
+
+  $ g_ret_lab = new_label()
+  ! parse_block(l, 0)
+  ? g_err != 0
+    ^ 1
+  ! fix_frame()
+  ! place(g_ret_lab)
+  # 尾声：x29 指向保存点，加回帧大小即恢复调用者的 sp。
+  # 帧大小只在 fix_frame 里算一次并存进 g_fsize，序言回填与尾声都用它 ——
+  # 两处各算一遍早先出过 16 倍的错（序言 sub #0x60、尾声 add #0x600）。
+  ! emit(enc_add_sp(g_fsize))
+  ! emit(enc_ldp_pair_at(29, 0))
+  ! emit(enc_ret())
+  ^ 0
+
+# 按真实槽数补齐 sub sp：不够就往后追加几条，大了就原位改写。
+# sub sp 的 imm12 不缩放、只到 4095，所以 >4095 要拆成多条。
+= fix_frame() int
+  @ fn_i int = list.len(g_subsp_at) - 1
+  @ at int = list.get(g_subsp_at, fn_i)
+  @ stp_at int = at + 4
+  # 帧 = 局部槽区 + 表达式求值的临时栈区 + 寄存器保存处。
+  # 临时栈区在局部槽之下（sp 往低走），峰值不够就会踩调用者的栈 ——
+  # 这种错不报错，只是结果莫名其妙（-5+100/4 得 251 而不是 20）。
+  @ want int = (g_nslot + g_tmpmax + 3) * 16
+  ? want > 4095
+    ! fail(str.cat3("栈帧太大（", str.num(want), " 字节，这一版上限 4095）"))
+    ^ 1
+  $ g_fsize = want                # 尾声要加回同样的值
+  ! wr32(at, enc_sub_sp(want))
+  ! wr32(stp_at, enc_stp_pair_at(31, 0))     # x29/x30 存在帧底偏移 0
+  ^ 0
+
+# 顶层全局变量：`@ 名字 类型` 或 `@ 名字 类型 = 常量`。
+# 和局部一样 '*' 是独立记号。初值必须是常量（见 read_const）。
+= parse_global(l *Lx) int
+  ! lx_next(l)
+  ? !(l.kind == 2)
+    ! fail("'@' 后面要跟变量名")
+    ^ 1
+  @ name str = l.name
+  ! lx_next(l)
+  @ tname str = ""
+  ? at_sym(l, 42)
+    ! lx_next(l)
+    ? l.kind == 2
+      $ tname = l.name
+      ! lx_next(l)
+  \ l.kind == 2
+    $ tname = l.name
+    ! lx_next(l)
+  @ addr int = glob_add(name, tname)
+  ? at_sym(l, 61) and l.tokbol == 0
+    ! lx_next(l)
+    @ v int = read_const(l)
+    ? g_err != 0
+      ^ 1
+    ! glob_set(addr, v)
+  ^ 0
+
+# ══ ELF64 容器 ════════════════════════════════════════════════════════
+
+= elf_header(eh *bytes.Buf, entry int, phoff int)
+  ! bytes.put(eh, 127)
+  ! bytes.put(eh, 69)
+  ! bytes.put(eh, 76)
+  ! bytes.put(eh, 70)
+  ! bytes.put(eh, 2)
+  ! bytes.put(eh, 1)
+  ! bytes.put(eh, 1)
+  ! bytes.put(eh, 0)
+  * i in 0..8
+    ! bytes.put(eh, 0)
+  ! put_le(eh, 2, 2)
+  ! put_le(eh, 183, 2)
+  ! put_le(eh, 1, 4)
+  ! put_le(eh, entry, 8)
+  ! put_le(eh, phoff, 8)
+  ! put_le(eh, 0, 8)
+  ! put_le(eh, 0, 4)
+  ! put_le(eh, 64, 2)
+  ! put_le(eh, 56, 2)
+  ! put_le(eh, 2, 2)              # e_phnum = 2：代码段 + 全局数据段
+  ! put_le(eh, 64, 2)
+  ! put_le(eh, 0, 2)
+  ! put_le(eh, 0, 2)
+
+= elf_phdr(ph *bytes.Buf, offset int, vaddr int, filesz int)
+  ! put_le(ph, 1, 4)
+  ! put_le(ph, 5, 4)
+  ! put_le(ph, offset, 8)
+  ! put_le(ph, vaddr, 8)
+  ! put_le(ph, vaddr, 8)
+  ! put_le(ph, filesz, 8)
+  ! put_le(ph, filesz, 8)
+  ! put_le(ph, 4096, 8)
+
+# R+W 段：全局变量。memsz 比 filesz 大出的部分就是 .bss，内核零填充 ——
+# 所以「没写初值的全局」天然是 0，不用真的往文件里塞零。
+= elf_phdr_rw(ph *bytes.Buf, offset int, vaddr int, filesz int)
+  ! put_le(ph, 1, 4)
+  ! put_le(ph, 6, 4)
+  ! put_le(ph, offset, 8)
+  ! put_le(ph, vaddr, 8)
+  ! put_le(ph, vaddr, 8)
+  ! put_le(ph, filesz, 8)
+  ! put_le(ph, filesz + 4096, 8)   # 多给一页 .bss 余量
+  ! put_le(ph, 4096, 8)
+
+= link(out_path str) int
+  # 代码段：R+X。字符串字面量是只读的，跟着代码走。
+  @ textsz int = bytes.len(g_code) + bytes.len(g_data)
+  # 数据段从下一个 4096 的倍数开始（p_offset ≡ p_vaddr mod 4096，
+  # DATA_VA 是 0xC00000 也是页对齐，两边同余即可）。
+  @ dataoff int = TEXT_OFF + textsz
+  ~ dataoff % 4096 != 0
+    $ dataoff = dataoff + (4096 - dataoff % 4096)
+  @ nglob int = bytes.len(g_globdata)
+  # p_filesz 不能是 0：Android 内核会跳过 filesz=0 的段，之后访问 DATA_VA 就 Bus error。
+  # 以前这里只"多写 1 个字节到文件"，但 p_filesz 仍然传的是 nglob(=0) —— 文件里
+  # 有字节、段头却说 0 字节，等于白写。现在段头与文件内容对齐：至少 8 字节。
+  @ dsz int = nglob
+  ? dsz == 0
+    $ dsz = 8
+
+  @ img *bytes.Buf = bytes.new(8192)
+  ! elf_header(img, TEXT_VA, 64)
+  ! elf_phdr(img, TEXT_OFF, TEXT_VA, textsz)
+  ! elf_phdr_rw(img, dataoff, DATA_VA, dsz)
+  ~ bytes.len(img) < TEXT_OFF
+    ! bytes.put(img, 0)
+  @ i int = 0
+  ~ i < bytes.len(g_code)
+    ! bytes.put(img, bytes.at(g_code, i))
+    $ i = i + 1
+  $ i = 0
+  ~ i < bytes.len(g_data)
+    ! bytes.put(img, bytes.at(g_data, i))
+    $ i = i + 1
+  # 补齐到数据段的文件偏移
+  ~ bytes.len(img) < dataoff
+    ! bytes.put(img, 0)
+  # 整块全局初值搬过去（以前只搬了第 1 个字节，第 2 个字节起永远丢失）
+  $ i = 0
+  ~ i < bytes.len(g_globdata)
+    ! bytes.put(img, bytes.at(g_globdata, i))
+    $ i = i + 1
+  # 段头声明了 dsz 字节，文件里就得有 dsz 字节（不足的补 0）
+  ~ bytes.len(img) < dataoff + dsz
+    ! bytes.put(img, 0)
+  ~ bytes.len(img) % 8 != 0
+    ! bytes.put(img, 0)
+  @ n int = fs.write_bytes(out_path, img.d, bytes.len(img))
+  ? n < 0
+    ! io.println("写不出产物文件")
+    ^ 1
+  ! io.println(str.cat3("产物 ", out_path, " 字节数："))
+  ! io.println(bytes.len(g_code))
+  ^ 0
+
+# ══ 顶层 ══════════════════════════════════════════════════════════════
+
+= compile(src str, out_path str) int
+  @ l *Lx = lx_new(src)
+  $ g_code = bytes.new(4096)
+  $ g_data = bytes.new(256)
+  $ g_str_pos = list.new(8)
+  $ g_str_off = list.new(8)
+  $ g_lab_pos = list.new(16)
+  $ g_fx_pos = list.new(16)
+  $ g_fx_lab = list.new(16)
+  $ g_fx_cond = list.new(16)
+  $ g_call_pos = list.new(16)
+  $ g_call_fn = list.new(16)
+  $ g_vhash = list.new(16)
+  $ g_vslot = list.new(16)
+  $ g_vtype = list.new(16)
+  $ g_stname = list.new(32)
+  $ g_globhash = list.new(32)
+  $ g_globaddr = list.new(32)
+  $ g_globtype = list.new(32)
+  $ g_globdata = bytes.new(256)
+  $ g_stfield = list.new(64)
+  $ g_stoff = list.new(64)
+  $ g_fnhash = list.new(8)
+  $ g_fnaddr = list.new(8)
+  $ g_fnnargs = list.new(8)
+  $ g_loop_top = list.new(4)
+  $ g_loop_out = list.new(4)
+  $ g_subsp_at = list.new(8)
+  $ g_subsp_cnt = list.new(8)
+  $ g_nslot = 0
+  $ g_tmpsz = 0
+  $ g_tmpmax = 0
+  $ g_err = 0
+  $ g_ret_lab = 0 - 1
+
+  # 入口桩：bl main → exit(x0)
+  @ entry_call int = pc()
+  ! emit(0x94000000)
+  ! enc_imm64(8, SYS_EXIT)
+  ! emit(enc_svc(0))
+  ! list.push(g_call_pos, entry_call)
+  ! list.push(g_call_fn, 0)          # 先占位，解析完再把目标改成真正的 main
+
+  ! lx_next(l)
+  @ nfn int = 0
+  ~ l.kind != 0 and g_err == 0
+    ? at_sym(l, 62)
+      ! lx_next(l)                        # 吃掉 '>'，然后把这一行剩下的记号跳完。
+      ~ l.kind != 0 and l.tokbol == 0     # 「先执行再判断」：只判断的话，遇到行首
+        ! lx_next(l)                      # 记号条件恒真，一次都不跑也永远退不出
+    \ at_sym(l, 61)
+      $ nfn = nfn + 1
+      ! parse_fn(l)
+    \ at_sym(l, 58)
+      ! parse_struct(l)
+    \ at_sym(l, 64) and l.tokbol == 1
+      ! parse_global(l)
+    \
+      ! fail(str.cat3("第 ", str.num(l.line), " 行：顶层只认 '> 引入'、': 结构体' 和 '= 函数'"))
+      ^ 1
+
+  ? g_err != 0
+    ^ 1
+  ? nfn == 0
+    ! fail("源码里没有 '= 函数'")
+    ^ 1
+  @ mi int = fn_index("main")
+  ? mi < 0
+    ! fail("源码里没有 '= main' 函数（可执行文件必须有入口）")
+    ^ 1
+  ! list.set(g_call_fn, 0, mi)
+  ? patch_all() != 0
+    ^ 1
+  ^ link(out_path)
+
+= main() int
+  ? args.user_count() < 1
+    ! io.println("用法：lingc <源文件.ling> [输出文件]")
+    ^ 2
+  @ path str = args.get(0)
+  @ out str = "a.out"
+  ? args.user_count() >= 2
+    $ out = args.get(1)
+  @ buf *byte = mem.alloc(SRC_MAX)
+  @ n int = fs.read(path, buf, SRC_MAX)
+  ? n <= 0
+    ! io.println(str.cat3("读不到源码：", path, ""))
+    ^ 1
+  ^ compile(str.from_bytes(buf, n), out)

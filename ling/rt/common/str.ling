@@ -1,0 +1,319 @@
+# 翎 运行时 · 字符串（不可变，带长度，附 NUL 尾巴）
+#
+# 一个 str 值 = 指向 { len, bytes..., 0 } 的指针。带 NUL 是为了让 WrenOS
+# 的 SYS_WRITE（只认 C 串）能零拷贝直接用 .data；带 len 是为了在 Linux 上
+# 走 write(fd, buf, n) 那条更硬的路。两个系统都吃得下，就靠这一个布局。
+
+import "mem"
+import "list"
+
+type Head = struct { n: int }
+
+fn make(n: int) -> str {
+    var p: *byte = mem.alloc(n + 9)
+    assert(p != null)
+    var h: *Head = cast(*Head, p)
+    h.n = n
+    p[8 + n] = 0
+    return cast(str, p)
+}
+
+fn at(s: str, i: int) -> byte { return s.data[i] }
+
+# 从内核给的 C 串（argv/envp/uname）就地复制成翎的 str
+fn from_cstr(p: *byte) -> str {
+    if p == null { return "" }
+    var n = 0
+    while p[n] != 0 { n += 1 }
+    return from_bytes(p, n)
+}
+
+fn contains(s: str, sub: str) -> bool {
+    if sub.len > s.len { return false }
+    var i = 0
+    while i + sub.len <= s.len {
+        var ok = true
+        var j = 0
+        while j < sub.len {
+            if s.data[i + j] != sub.data[j] { ok = false break }
+            j += 1
+        }
+        if ok { return true }
+        i += 1
+    }
+    return false
+}
+
+fn count_of(s: str, ch: byte) -> int {
+    var c = 0
+    var i = 0
+    while i < s.len { if s.data[i] == ch { c += 1 } i += 1 }
+    return c
+}
+
+fn index(s: str, sub: str) -> int {
+    if sub.len == 0 or sub.len > s.len { return -1 }
+    var i = 0
+    while i + sub.len <= s.len {
+        var ok = true
+        var j = 0
+        while j < sub.len { if s.data[i + j] != sub.data[j] { ok = false break } j += 1 }
+        if ok { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn trim(s: str) -> str {
+    var a = 0
+    var b = s.len
+    while a < b and s.data[a] <= 32 { a += 1 }
+    while b > a and s.data[b - 1] <= 32 { b -= 1 }
+    return str.slice(s, a, b)          # 限定名：内建 slice(T,n) 会抢走裸名
+}
+
+fn upper(s: str) -> str {
+    var out = make(s.len)
+    var i = 0
+    while i < s.len {
+        var c = s.data[i]
+        if c >= 97 and c <= 122 { c = c - 32 }
+        out.data[i] = c
+        i += 1
+    }
+    return out
+}
+
+fn repeat_char(ch: byte, n: int) -> str {
+    var out = make(n)
+    var i = 0
+    while i < n { out.data[i] = ch i += 1 }
+    return out
+}
+
+fn from_bytes(p: *byte, n: int) -> str {
+    var s = make(n)
+    var i = 0
+    while i < n { s.data[i] = p[i]; i += 1 }
+    return s
+}
+
+fn eq(a: str, b: str) -> bool {
+    # 注意：这里不能用 `a == b`。编译器把 str 的 == 编到本函数上，
+    # 那样写就是自我无限递归（曾经真的爆栈）。比地址一律走整数轨。
+    if cast(int, a) == cast(int, b) { return true }
+    if cast(int, a) == 0 or cast(int, b) == 0 { return false }
+    if a.len != b.len { return false }
+    var i = 0
+    while i < a.len {
+        if a.data[i] != b.data[i] { return false }
+        i += 1
+    }
+    return true
+}
+
+fn ne(a: str, b: str) -> bool { return !eq(a, b) }
+
+fn starts(s: str, pre: str) -> bool {
+    if s.len < pre.len { return false }
+    var i = 0
+    while i < pre.len { if s.data[i] != pre.data[i] { return false } i += 1 }
+    return true
+}
+
+fn concat(a: str, b: str) -> str {
+    if a == null { return b }
+    if b == null { return a }
+    var n = a.len + b.len
+    var out = make(n)
+    var i = 0
+    while i < a.len { out.data[i] = a.data[i]; i += 1 }
+    var j = 0
+    while j < b.len { out.data[i + j] = b.data[j]; j += 1 }
+    return out
+}
+
+fn cat3(a: str, b: str, c: str) -> str { return concat(concat(a, b), c) }
+
+# 十进制：负数带符号（v1 不管 INT64_MIN 取负会溢出这件事，文档已写）
+fn num(v: int) -> str {
+    var neg = false
+    var x = v
+    if x < 0 { neg = true; x = -x }
+    var tmp: [24]byte
+    var n = 0
+    if x == 0 {
+        tmp[0] = 48
+        n = 1
+    }
+    while x > 0 {
+        tmp[n] = 48 + x % 10
+        x = x / 10
+        n += 1
+    }
+    var out = make(n + (neg ? 1 : 0))
+    var o = 0
+    if neg { out.data[0] = 45; o = 1 }
+    var i = 0
+    while i < n { out.data[o + i] = tmp[n - 1 - i]; i += 1 }
+    return out
+}
+
+fn hex(v: int) -> str {
+    var d: [16]byte
+    var i = 0
+    while i < 16 {
+        var raw = (v >> ((15 - i) * 4)) & 0xF
+        if raw < 10 { d[i] = 48 + raw } else { d[i] = 87 + raw }
+        i += 1
+    }
+    var out = make(18)
+    out.data[0] = 48
+    out.data[1] = 120
+    var k = 0
+    while k < 16 { out.data[2 + k] = d[k]; k += 1 }
+    return out
+}
+
+fn pad(s: str, w: int) -> str {
+    if s.len >= w { return s }
+    var out = make(w)
+    var i = 0
+    while i < w - s.len { out.data[i] = 32; i += 1 }
+    var j = 0
+    while j < s.len { out.data[i + j] = s.data[j]; j += 1 }
+    return out
+}
+
+# 右对齐、用 '0' 填充：pad0("7", 3) = "007"
+# 与 pad() 的区别是填充字符 —— 时间/编号要的是补零，不是补空格
+fn pad0(s: str, w: int) -> str {
+    if s.len >= w { return s }
+    var out = make(w)
+    var i = 0
+    while i < w - s.len { out.data[i] = 48; i += 1 }
+    var j = 0
+    while j < s.len { out.data[i + j] = s.data[j]; j += 1 }
+    return out
+}
+
+fn repeat(s: str, n: int) -> str {
+    var out = make(s.len * n)
+    var i = 0
+    var o = 0
+    while i < n {
+        var j = 0
+        while j < s.len { out.data[o + j] = s.data[j]; j += 1 }
+        o += s.len
+        i += 1
+    }
+    return out
+}
+
+fn index_of(s: str, ch: byte) -> int {
+    var i = 0
+    while i < s.len { if s.data[i] == ch { return i } i += 1 }
+    return -1
+}
+
+fn slice(s: str, from: int, to: int) -> str {
+    var a = from
+    var b = to
+    if a < 0 { a = 0 }
+    if b > s.len { b = s.len }
+    if b < a { b = a }
+    return from_bytes(s.data + a, b - a)
+}
+
+fn hash(s: str) -> int {          # FNV-1a 64 位：给 map 当键用
+    var h = 14695981039346656037
+    var i = 0
+    while i < s.len {
+        h = h ^ cast(int, s.data[i])
+        h = h * 1099511628211
+        i += 1
+    }
+    return h
+}
+
+fn to_int(s: str) -> int {
+    var v = 0
+    var i = 0
+    var neg = false
+    if s.len > 0 {
+        if s.data[0] == 45 { neg = true; i = 1 }
+    }
+    while i < s.len {
+        var c = s.data[i]
+        if c < 48 or c > 57 { break }
+        v = v * 10 + (c - 48)
+        i += 1
+    }
+    return neg ? -v : v
+}
+
+# ── 文本处理三件套（split / replace / lower）─────────────────────────
+# 这三个是写工具程序（记事本、计算器、密码生成器）最常用、也最缺的。
+
+fn lower(s: str) -> str {
+    var out = make(s.len)
+    var i = 0
+    while i < s.len {
+        var c = s.data[i]
+        if c >= 65 and c <= 90 { c = c + 32 }
+        out.data[i] = c
+        i += 1
+    }
+    return out
+}
+
+# 把 s 里所有 old 子串换成 new。
+# 逐字节扫描 + 原地匹配；old 为空串直接返回原串（否则会无限插入）。
+fn replace(s: str, old: str, new: str) -> str {
+    if old.len == 0 or old.len > s.len { return s }
+    var out: str = ""
+    var start = 0
+    var i = 0
+    while i + old.len <= s.len {
+        var ok = true
+        var j = 0
+        while j < old.len { if s.data[i + j] != old.data[j] { ok = false break } j += 1 }
+        if ok {
+            out = concat(out, str.slice(s, start, i))
+            out = concat(out, new)
+            i += old.len
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    out = concat(out, str.slice(s, start, s.len))
+    return out
+}
+
+# 按 sep 把 s 切成若干段，返回一个 list（元素是 str 指针，按 int 字存）。
+# 取回元素：cast(str, list.get(l, i))。
+# sep 为空串时整串作为一个元素返回（不逐字符拆，那意义不大且费内存）。
+fn split(s: str, sep: str) -> *list.List {
+    var l = list.new(4)
+    if sep.len == 0 {
+        list.push(l, cast(int, s))
+        return l
+    }
+    var start = 0
+    var i = 0
+    while i + sep.len <= s.len {
+        var ok = true
+        var j = 0
+        while j < sep.len { if s.data[i + j] != sep.data[j] { ok = false break } j += 1 }
+        if ok {
+            list.push(l, cast(int, str.slice(s, start, i)))
+            i += sep.len
+            start = i
+        } else {
+            i += 1
+        }
+    }
+    list.push(l, cast(int, str.slice(s, start, s.len)))
+    return l
+}

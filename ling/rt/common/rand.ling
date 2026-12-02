@@ -1,0 +1,38 @@
+# 翎 · xorshift64*：不需要密码学，只需要可复现
+import "list"
+import "mem"
+
+type Rng = struct { s: int }
+
+fn new(seed: int) -> *Rng {
+    var r: *Rng = mem.alloc(8)
+    assert(r != null)
+    r.s = seed == 0 ? 0x9E3779B97F4A7C15 : seed
+    return r
+}
+
+fn next(r: *Rng) -> int {
+    var x = r.s
+    x ^= x >> 12
+    x ^= x << 25
+    x ^= x >> 27
+    r.s = x
+    return x * 2685821657736338717
+}
+
+# 取低位的非负数，别用 abs()：最小负数取负会溢出
+fn below(r: *Rng, n: int) -> int {
+    if n <= 0 { return 0 }
+    return (next(r) & 0x7FFFFFFFFFFFFFFF) % n
+}
+
+fn shuffle(r: *Rng, l: *list.List) {
+    var i = list.len(l) - 1
+    while i > 0 {
+        var j = below(r, i + 1)
+        var t = list.get(l, i)
+        list.set(l, i, list.get(l, j))
+        list.set(l, j, t)
+        i -= 1
+    }
+}

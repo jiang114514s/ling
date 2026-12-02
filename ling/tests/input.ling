@@ -1,0 +1,25 @@
+> io
+> str
+
+= main() int
+  ! io.println("== 输入功能自测 ==")
+
+  @ 名字 str = io.ask("名字：")
+  ! io.println("你好，" + 名字)
+
+  @ 岁数 int = io.ask_int("岁数：", -1)
+  ! io.println("明年 " + str.num(岁数 + 1) + " 岁")
+
+  @ 坏数 int = io.ask_int("乱输入：", -1)
+  ! io.println("兜底值 " + str.num(坏数))
+
+  @ n int = 0
+  ~ true
+    @ 行 str = io.read_line()
+    ? io.eof()
+      ~ (跳出)
+    $ n = n + 1
+    ! io.println("第 " + str.num(n) + " 行：" + 行)
+
+  ! io.println("读完，eof=" + str.num(io.eof()))
+  ^ 0

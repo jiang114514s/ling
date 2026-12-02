@@ -1,0 +1,6 @@
+= sink(x str) int
+  ^ 0
+= main() int
+  ! sink("abc")
+  ! sink("翎语言")
+  ^ 0

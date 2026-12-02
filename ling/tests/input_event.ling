@@ -1,0 +1,8 @@
+# 手机输入事件回归：输入行必须按宿主协议输出
+> io
+> input_event
+
+= main() int
+  @ n int = input_event.pump(7, 2)
+  ! io.println("pumped=" + str.num(n))
+  ^ 0

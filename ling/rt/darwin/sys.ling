@@ -1,0 +1,61 @@
+# 翎 运行时 · Darwin 后端（macOS / iOS，arm64）
+#
+# 约定与 Linux 两处不同，都在编译器 emit_svc 里处理：
+#   1) 调用号放 x16，陷入指令是 svc #0x80
+#   2) 出错时进位位置 1、x0 是正的 errno —— 编译器把它翻成 -errno，
+#      于是上层代码可以继续用「负数=错」这一套统一判断
+let NR_exit   = 1
+let NR_read   = 3
+let NR_write  = 4
+let NR_close  = 6
+let NR_getpid = 20
+let NR_open   = 5
+let NR_gettime = 116          # gettimeofday(2)：timeval{sec, usec}
+let O_RDONLY  = 0
+let NR_nanosleep = 240
+
+var tv: [16]int
+
+fn write(fd: int, p: *byte, n: int) -> int { return sys_raw(NR_write, fd, p, n) }
+fn write_str(s: str) -> int { return write(1, s.data, s.len) }
+fn exit(code: int) { sys_raw(NR_exit, code); while true { } }
+fn getpid() -> int { return sys_raw(NR_getpid) }
+
+// 从标准输入读一段（fd=0）。返回字节数，0 = 输入结束，负数出错。
+fn read_stdin(buf: *byte, n: int) -> int { return sys_raw(NR_read, 0, buf, n) }
+
+fn read_file(path: str, buf: *byte, n: int) -> int {
+    var fd = sys_raw(NR_open, path.data, O_RDONLY, 0x1000)     # mode 参数在无 O_CREAT 时被忽略
+    if fd < 0 { return -1 }
+    var got = sys_raw(NR_read, fd, buf, n)
+    sys_raw(NR_close, fd)
+    if got < 0 { return -1 }
+    return got
+}
+
+fn uptime_ms() -> int {
+    var ok = sys_raw(NR_gettime, addr_of(tv[0]), 0)
+    if ok != 0 { return -1 }
+    return tv[0] * 1000 + tv[1] / 1000
+}
+
+fn unsupported() -> int { return -1 }
+fn yield() -> int { return unsupported() }        # macOS 不暴露 sched_yield 系统调用
+fn uname(out: *byte) -> int { return unsupported() }
+fn sysname() -> str { return "darwin" }
+fn open(path: str, flags: int) -> int { return sys_raw(NR_open, path.data, flags, 0) }
+fn close(fd: int) -> int { return sys_raw(NR_close, fd) }
+fn fork() -> int { return unsupported() }
+fn spawn(path: str) -> int { return unsupported() }
+fn wait(st: *int) -> int { return unsupported() }
+fn kill(pid: int, sig: int) -> int { return unsupported() }
+fn signal(sig: int, h: int) -> int { return unsupported() }
+fn sigreturn(pc: int) -> int { return unsupported() }
+fn has_files() -> bool { return true }
+fn sleep_ms(ms: int) -> int {
+    tv[0] = ms / 1000
+    tv[1] = (ms % 1000) * 1000000000
+    return sys_raw(NR_nanosleep, addr_of(tv[0]), 0, 0, 0)
+}
+
+fn init() { }

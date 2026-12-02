@@ -1,0 +1,11 @@
+# 兼容层：有些教程/示例会写 `> os`，这里把它转到已有的模块。
+# 翎本身没有叫 os 的标准库，文件、环境、时间分别是 fs / env / time。
+import "fs"
+import "env"
+import "time"
+import "str"
+# 透传常用名字，写 `os` 也能用（实际是 fs/env/time 的别名）
+fn exists(path: str) -> bool { return fs.exists(path) }
+fn read(path: str, buf: *byte, cap: int) -> int { return fs.read(path, buf, cap) }
+fn write_bytes(path: str, p: *byte, n: int) -> int { return fs.write_bytes(path, p, n) }
+fn getenv(k: str) -> str { return env.get(k) }

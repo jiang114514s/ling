@@ -1,0 +1,143 @@
+# 翎 运行时 · 输入输出（两个系统同一套 API）
+#
+# 差异全在 sys 后端里消化：WrenOS 要分块 + NUL 结尾，Linux 直接 write(1,...)。
+# 这一层只负责「把值变成文字」，所以两个系统上看到的行为完全一致。
+
+import "mem"
+import "str"
+
+fn put(s: str) { sys.write_str(s) }
+
+fn print(s: str)  { put(s) }
+fn print(n: int)  { put(str.num(n)) }
+fn print(b: bool) { put(b ? "true" : "false") }
+fn print(p: *void) { put(str.hex(cast(int, p))) }
+
+fn println(s: str)  { put(s); put("\n") }
+fn println(n: int)  { put(str.num(n)); put("\n") }
+fn println(b: bool) { put(b ? "true" : "false"); put("\n") }
+fn println(p: *void) { put(str.hex(cast(int, p))); put("\n") }
+fn println() { put("\n") }
+
+fn nl() { put("\n") }
+fn sp() { put(" ") }
+
+fn print2(a: int, b: int)  { put(str.num(a)); put(" "); put(str.num(b)); put("\n") }
+fn print2(a: str, b: str)  { put(a); put(b); put("\n") }
+fn print3(a: int, b: int, c: int) {
+    put(str.num(a)); put(" "); put(str.num(b)); put(" "); put(str.num(c)); put("\n")
+}
+
+# 断言失败的路径（编译器为 assert() 生成对它的调用）
+fn fail(msg: str) {
+    put("panic: ")
+    put(msg)
+    put("\n")
+    sys.exit(101)
+}
+
+fn exit(code: int) { sys.exit(code) }
+fn flush() { }
+
+# ── 输入 ──────────────────────────────────────────────────────────────
+# 一次读一行（到 '\n' 为止，返回值不含换行符）。
+# 内置缓冲：一次系统调用读满一块，逐行切给调用者，所以连续调用很快。
+let IN_CAP = 4096
+var in_buf: *byte = null
+var in_len: int = 0
+var in_pos: int = 0
+var in_eof: bool = false
+
+# 把内部缓冲区补满。返回是否还有数据。
+fn in_refill() -> bool {
+    if in_pos < in_len { return true }
+    if in_eof { return false }
+    if in_buf == null { in_buf = mem.alloc(IN_CAP) }
+    var n = sys.read_stdin(in_buf, IN_CAP)
+    if n <= 0 { in_eof = true; return false }
+    in_len = n
+    in_pos = 0
+    return true
+}
+
+# 输入是否已经结束（读到 EOF 了）。
+# read_line 返回空串时，用它区分「用户敲了空行」还是「没有更多输入了」。
+fn eof() -> bool { return in_eof }
+
+# 重置输入状态（比如跑完一段之后想重新读）
+fn reset_input() { in_len = 0; in_pos = 0; in_eof = false }
+
+# 读一行（到 '\n' 为止，返回值不含换行符）。
+# 读到结尾（EOF）返回空串 ""。判断 line.len == 0 就是没有更多输入。
+# 想区分「空行」和「输入结束」，用 io.eof() 查（见下）。
+# 用法： var line = io.read_line()
+fn read_line() -> str {
+    var acc: *byte = mem.alloc(1024)
+    var cap = 1024
+    var n = 0
+    while true {
+        if !in_refill() {
+            if n == 0 { return "" }   # 空串 = 没有更多输入
+            var r: *byte = mem.alloc(n + 9)
+            var h: *Head = cast(*Head, r)
+            h.n = n
+            var k = 0
+            while k < n { r[8 + k] = acc[k]; k += 1 }
+            r[8 + n] = 0
+            return cast(str, r)
+        }
+        var c = in_buf[in_pos]
+        in_pos += 1
+        if c == 10 { break }             # '\n'
+        if c == 13 { continue }          # 跳过 '\r'（Windows 换行）
+        if n + 1 >= cap {
+            var bigger: *byte = mem.alloc(cap * 2)
+            var j = 0
+            while j < n { bigger[j] = acc[j]; j += 1 }
+            acc = bigger
+            cap = cap * 2
+        }
+        acc[n] = c
+        n += 1
+    }
+    var r: *byte = mem.alloc(n + 9)
+    var h: *Head = cast(*Head, r)
+    h.n = n
+    var k = 0
+    while k < n { r[8 + k] = acc[k]; k += 1 }
+    r[8 + n] = 0
+    return cast(str, r)
+}
+
+# 提示一句再读一行（终端上一行搞定）
+fn ask(prompt: str) -> str {
+    put(prompt)
+    return read_line()
+}
+
+# 读一行并当作整数；不是数字时返回 fallback
+fn ask_int(prompt: str, fallback: int) -> int {
+    put(prompt)
+    var line = read_line()
+    if line.len == 0 { return fallback }
+    var t = str.trim(line)
+    if t.len == 0 { return fallback }
+    # 校验：必须整串都是数字（允许开头 +/-）
+    var i = 0
+    if t.data[0] == 45 or t.data[0] == 43 { i = 1 }
+    if i >= t.len { return fallback }
+    while i < t.len {
+        var c = t.data[i]
+        if c < 48 or c > 57 { return fallback }
+        i += 1
+    }
+    return str.to_int(t)
+}
+
+# 读一个文件的全部文本；失败返回 null。两个系统都走 sys.read_file。
+fn slurp(path: str, buf: *byte, cap: int) -> int {
+    return sys.read_file(path, buf, cap)
+}
+
+fn os() -> str { return os_name() }
+fn is_wrenos() -> bool { return os_kind() == 0 }

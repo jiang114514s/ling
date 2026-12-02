@@ -1,0 +1,160 @@
+# 翎运行时 · 动态事件队列
+#
+# 事件在运行时创建并排队；poll(now) 会按到期时间取出事件，交给回调。
+# 回调签名：fn callback(kind: int, value: int) -> void
+# fnptr 在翎里就是 *void，状态通过 value 或显式结构体指针传入。
+#
+# event.add       一次性事件，触发后自动删除
+# event.every     周期事件，返回 id；到点触发后会排下一轮
+# event.cancel    用 id 取消周期事件
+import "dyn"
+import "mem"
+
+type Event = struct { id: int, at: int, kind: int, value: int, every: int, cb: *void, dead: bool, text: str }
+type Queue = struct { xs: *dyn.Vec, next_id: int, alive: int }
+
+fn queue(cap: int) -> *Queue {
+    var q: *Queue = alloc(Queue)
+    assert(q != null)
+    q.xs = dyn.vec(cap)
+    q.next_id = 1
+    q.alive = 0
+    return q
+}
+
+fn next_id(q: *Queue) -> int {
+    var id = q.next_id
+    q.next_id += 1
+    q.alive += 1
+    return id
+}
+
+fn less(a: int, b: int) -> int {
+    var x: *Event = cast(*Event, a)
+    var y: *Event = cast(*Event, b)
+    if x.at < y.at { return -1 }
+    if x.at > y.at { return 1 }
+    return 0
+}
+
+fn add(q: *Queue, at: int, kind: int, value: int, cb: *void) -> int {
+    var e: *Event = alloc(Event)
+    assert(e != null)
+    e.id = next_id(q)
+    e.at = at
+    e.kind = kind
+    e.value = value
+    e.every = 0
+    e.dead = false
+    e.cb = cb
+    e.text = ""
+    dyn.push(q.xs, cast(int, e))
+    return e.id
+}
+
+fn every(q: *Queue, first_at: int, period_ms: int, kind: int, value: int, cb: *void) -> int {
+    assert(period_ms > 0)
+    var e: *Event = alloc(Event)
+    assert(e != null)
+    e.id = next_id(q)
+    e.at = first_at
+    e.kind = kind
+    e.value = value
+    e.every = period_ms
+    e.dead = false
+    e.cb = cb
+    e.text = ""
+    dyn.push(q.xs, cast(int, e))
+    return e.id
+}
+
+fn add_text(q: *Queue, at: int, kind: int, value: int, text: str, cb: *void) -> int {
+    var e: *Event = alloc(Event)
+    assert(e != null)
+    e.id = next_id(q)
+    e.at = at
+    e.kind = kind
+    e.value = value
+    e.every = 0
+    e.dead = false
+    e.cb = cb
+    e.text = text
+    dyn.push(q.xs, cast(int, e))
+    return e.id
+}
+
+fn sort_now(q: *Queue) {
+    # dyn.Vec 和 list 都是连续 64 位槽；这里按 Vec 内容做插入排序，
+    # 避免把内部存储暴露成第二套容器 API。
+    var i = 1
+    while i < q.xs.n {
+        var j = i
+        while j > 0 and less(dyn.get(q.xs, j - 1), dyn.get(q.xs, j)) > 0 {
+            var t = dyn.get(q.xs, j - 1)
+            dyn.set(q.xs, j - 1, dyn.get(q.xs, j))
+            dyn.set(q.xs, j, t)
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+fn find_at(q: *Queue, id: int) -> int {
+    var i = 0
+    while i < q.xs.n {
+        var e: *Event = cast(*Event, dyn.get(q.xs, i))
+        if e.id == id { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn cancel(q: *Queue, id: int) -> bool {
+    var i = find_at(q, id)
+    if i < 0 { return false }
+    var e: *Event = cast(*Event, dyn.get(q.xs, i))
+    dyn.remove(q.xs, i)
+    q.alive -= 1
+    mem.free(e)
+    return true
+}
+
+fn poll(q: *Queue, now: int) -> int {
+    sort_now(q)
+    var fired = 0
+    while q.xs.n > 0 {
+        var e: *Event = cast(*Event, dyn.get(q.xs, 0))
+        if e.at > now { break }
+        dyn.remove(q.xs, 0)
+        if !e.dead {
+            if e.cb != null {
+                var cb: *void = e.cb
+                cb(e.kind, e.value)
+            }
+            fired += 1
+        }
+        if e.every > 0 and !e.dead {
+            # 周期事件不释放对象：把同一对象排下一轮。回调中 cancel 也会置 dead。
+            e.at = e.at + e.every
+            dyn.push(q.xs, cast(int, e))
+        } else {
+            q.alive -= 1
+            mem.free(e)
+        }
+    }
+    return fired
+}
+
+fn len(q: *Queue) -> int { return q.xs.n }
+fn alive(q: *Queue) -> int { return q.alive }
+
+fn free(q: *Queue) {
+    if q == null { return }
+    while q.xs.n > 0 {
+        var e: *Event = cast(*Event, dyn.get(q.xs, 0))
+        dyn.remove(q.xs, 0)
+        mem.free(e)
+    }
+    mem.free(q.xs)
+    mem.free(q)
+}

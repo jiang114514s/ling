@@ -1,0 +1,131 @@
+# 翎 运行时 · 通配与路径匹配
+#
+# ROADMAP 里点名缺的一块。只做匹配，不做目录遍历（遍历要 fs 递归，
+# 那是另一件事）。编译器工具链最常用的就是「这个文件名符不符合 *.ling」。
+#
+# 语法：`*` 匹配任意字符（不含分隔符）· `?` 匹配单个字符（不含分隔符）
+#       `**` 跨目录匹配 · `[abc]` 字符集 · `[a-z]` 范围 · `[!abc]` 取反
+# 立场：**不回溯有限自动机**，用经典的双指针 + 星号回溯，够用且代码短。
+#       恶意模式最多退化成 O(n·m)，没有指数爆炸。
+
+import "str"
+
+fn is_sep(c: byte) -> bool { return c == 47 }        # '/'
+
+# 单段匹配（`*` 不跨 `/`）。sep_stop=true 时不让通配符吃掉分隔符。
+fn match_seg(pat: str, s: str, from_i: int, from_j: int, cross: bool) -> bool {
+    var i = from_i
+    var j = from_j
+    var star = -1           # 最近一个 `*` 在模式里的位置
+    var mark = 0            # 当时匹配到字符串的哪里
+
+    while j < s.len {
+        # 星号：先记下位置，贪心往后吞
+        if i < pat.len and pat.data[i] == 42 {
+            star = i
+            mark = j
+            i += 1
+            continue
+        }
+        # 字符集 [..]
+        if i < pat.len and pat.data[i] == 91 {
+            var hit = false
+            var neg = false
+            var k = i + 1
+            if k < pat.len and (pat.data[k] == 33 or pat.data[k] == 94) { neg = true k += 1 }
+            var lo = 0
+            var first = true
+            while k < pat.len and pat.data[k] != 93 {
+                if pat.data[k] == 45 and !first and k + 1 < pat.len and pat.data[k + 1] != 93 {
+                    var hi = pat.data[k + 1]
+                    if s.data[j] >= lo and s.data[j] <= hi { hit = true }
+                    k += 2
+                    first = false
+                    continue
+                }
+                lo = pat.data[k]
+                if s.data[j] == lo { hit = true }
+                k += 1
+                first = false
+            }
+            if k >= pat.len {          # 没闭合的 `[`：当普通字符处理
+                if pat.data[i] == s.data[j] { i += 1 j += 1 continue }
+                return false
+            }
+            if hit == neg {            # 取反后没命中
+                if star < 0 { return false }
+                mark += 1
+                j = mark
+                i = star + 1
+                continue
+            }
+            i = k + 1
+            j += 1
+            continue
+        }
+        # `?` 或普通字符
+        if i < pat.len {
+            var pc = pat.data[i]
+            var okq = pc == 63
+            # 关键：分隔符约束**只**管通配符能吞多宽，不管字面量比较。
+            # 模式里的 '/' 就是个普通字符，照常比对。
+            if pc == 63 {
+                if cross or !is_sep(s.data[j]) { i += 1 j += 1 continue }
+            }
+            if pc == s.data[j] { i += 1 j += 1 continue }
+        }
+        # 不匹配：回退到上一个星号，让它多吞一个字符。
+        # 注意这里**不能**一见到 '/' 就整体失败 —— `*` 只是不跨分隔符，
+        # 吞到分隔符就该停下（`a/*c` 要能匹配 `a/bc`）。
+        if star < 0 { return false }
+        if !cross and is_sep(s.data[j]) {
+            # 星号吃不下 '/'：把模式里紧跟星号的连续星号跳过，看后面是不是字面 '/'
+            var k2 = star + 1
+            while k2 < pat.len and pat.data[k2] == 42 { k2 += 1 }
+            if k2 >= pat.len or pat.data[k2] != 47 { return false }
+        }
+        mark += 1
+        j = mark
+        i = star + 1
+    }
+    # 模式尾部剩下的必须全是 `*`
+    while i < pat.len and pat.data[i] == 42 { i += 1 }
+    return i == pat.len
+}
+
+# 完整匹配：`*` 可以跨 `/`（`**` 是它的显式写法，这里等价）
+fn match(pat: str, s: str) -> bool {
+    return match_seg(pat, s, 0, 0, true)
+}
+
+# 单段匹配：`*` 不跨 `/`，像 shell 的普通文件名通配
+fn match_path(pat: str, s: str) -> bool {
+    return match_seg(pat, s, 0, 0, false)
+}
+
+# 找第一个「不含通配符」的公共前缀长度，用来做快速排除
+fn literal_prefix(pat: str) -> int {
+    var i = 0
+    while i < pat.len {
+        var c = pat.data[i]
+        if c == 42 or c == 63 or c == 91 { break }
+        i += 1
+    }
+    return i
+}
+
+# 常量常见模式，省得每次现拼字符串
+fn is_ling(s: str) -> bool { return match_path("*.ling", s) }
+fn is_c(s: str) -> bool { return match_path("*.c", s) }
+fn is_md(s: str) -> bool { return match_path("*.md", s) }
+fn is_expect(s: str) -> bool { return match_path("*.expect.txt", s) }
+
+# 多个模式任一命中
+fn match_any(pats: []str, s: str) -> bool {
+    var i = 0
+    while i < pats.len {
+        if match_path(pats[i], s) { return true }
+        i += 1
+    }
+    return false
+}

@@ -1,0 +1,9 @@
+> io
+> gui
+
+= main() int
+  @ w int = gui.window("点一下")
+  @ id int = gui.button(w, "保存")
+  ! io.println("id=" + str.num(id))
+  ! gui.close(w)
+  ^ 0

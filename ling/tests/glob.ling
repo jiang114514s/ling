@@ -1,0 +1,63 @@
+import "glob"
+import "str"
+import "io"
+
+fn ck(name: str, got: bool, want: bool) -> int {
+    if got == want {
+        io.println("ok   " + name)
+        return 0
+    }
+    io.println("FAIL " + name + "  得到 " + (got ? "真" : "假") + "，期望 " + (want ? "真" : "假"))
+    return 1
+}
+
+fn main() -> int {
+    var bad = 0
+    # 基础
+    bad += ck("*.ling 匹配 a.ling", glob.match_path("*.ling", "a.ling"), true)
+    bad += ck("*.ling 不匹配 a.c", glob.match_path("*.ling", "a.c"), false)
+    bad += ck("精确相等", glob.match_path("abc", "abc"), true)
+    bad += ck("精确不等", glob.match_path("abc", "abd"), false)
+    bad += ck("空模式匹配空串", glob.match_path("", ""), true)
+    bad += ck("空模式不匹配非空", glob.match_path("", "a"), false)
+    bad += ck("纯星号匹配一切", glob.match_path("*", "anything"), true)
+    bad += ck("尾部星号", glob.match_path("ab*", "abcdef"), true)
+    bad += ck("头部星号", glob.match_path("*cd", "abcd"), true)
+    bad += ck("中缀星号", glob.match_path("a*f", "abcdef"), true)
+    bad += ck("星号要吃掉中间", glob.match_path("a*e*f", "abcdef"), true)
+    bad += ck("星号吃空", glob.match_path("a*f", "af"), true)
+
+    # ?
+    bad += ck("? 匹配一个字符", glob.match_path("a?c", "abc"), true)
+    bad += ck("? 不多匹配", glob.match_path("a?c", "abbc"), false)
+    bad += ck("? 不匹配空", glob.match_path("a?c", "ac"), false)
+
+    # 不跨分隔符
+    bad += ck("* 不跨 /", glob.match_path("a/*c", "a/b/c"), false)
+    bad += ck("匹配同段", glob.match_path("a/*c", "a/bc"), true)
+    bad += ck("match 可跨 /", glob.match("a*c", "a/b/c"), true)
+
+    # 字符集
+    bad += ck("字符集命中", glob.match_path("[abc]d", "bd"), true)
+    bad += ck("字符集未命中", glob.match_path("[abc]d", "xd"), false)
+    bad += ck("范围命中", glob.match_path("[a-z]1", "q1"), true)
+    bad += ck("范围未命中", glob.match_path("[a-z]1", "Q1"), false)
+    bad += ck("取反命中", glob.match_path("[!abc]d", "xd"), true)
+    bad += ck("取反未命中", glob.match_path("[!abc]d", "ad"), false)
+
+    # 复杂组合
+    bad += ck("*.expect.txt", glob.is_expect("tour.expect.txt"), true)
+    bad += ck("中文文件名", glob.is_ling("中文词频.ling"), true)
+    bad += ck("深层路径", glob.match("src/*/*.c", "src/a/b.c"), true)
+
+    # 病态模式：不该指数爆炸
+    bad += ck("多星号不炸", glob.match_path("*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaac"), false)
+    bad += ck("多星号命中", glob.match_path("*a*a*b", "xxaxxaxxb"), true)
+
+    # 前缀
+    bad += ck("前缀 abc", glob.literal_prefix("abc*def") == 3, true)
+    bad += ck("前缀为空", glob.literal_prefix("*abc") == 0, true)
+
+    io.println("失败 " + str.num(bad) + " 条")
+    return bad
+}

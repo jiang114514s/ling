@@ -1,0 +1,104 @@
+# 翎 运行时 · 可变长列表（存 64 位字；无泛言，值就是 int/指针）
+import "mem"
+
+type List = struct { n: int, cap: int, d: *int }
+
+fn new(cap: int) -> *List {
+    var c = cap
+    if c < 4 { c = 4 }
+    var l: *List = mem.alloc(24)
+    assert(l != null)
+    l.d = mem.alloc(c * 8)
+    assert(l.d != null)
+    l.n = 0
+    l.cap = c
+    return l
+}
+
+fn grow(l: *List) {
+    var nc = l.cap * 2
+    var nd: *int = mem.alloc(nc * 8)
+    assert(nd != null)
+    var i = 0
+    while i < l.n { nd[i] = l.d[i] i += 1 }
+    mem.free(l.d)
+    l.d = nd
+    l.cap = nc
+}
+
+fn push(l: *List, v: int) {
+    if l.n >= l.cap { grow(l) }
+    l.d[l.n] = v
+    l.n += 1
+}
+
+fn len(l: *List) -> int { return l.n }
+fn get(l: *List, i: int) -> int {
+    assert(i >= 0 and i < l.n)
+    return l.d[i]
+}
+fn set(l: *List, i: int, v: int) {
+    assert(i >= 0 and i < l.n)
+    l.d[i] = v
+}
+fn pop(l: *List) -> int {
+    if l.n == 0 { return -1 }
+    l.n -= 1
+    return l.d[l.n]
+}
+fn clear(l: *List) { l.n = 0 }
+
+fn to_str(l: *List) -> str {
+    var n = list.len(l)          # 内建名要写限定名，见 SPEC 第 3 条
+    if n == 0 { return "[]" }
+    var out = "[" + str.num(list.get(l, 0))
+    var i = 1
+    while i < n { out = out + "," + str.num(list.get(l, i)) i += 1 }
+    return out + "]"
+}
+
+# 从切片造一个列表（元素按字长搬运）
+fn from_ints(s: []int) -> *List {
+    var l = new(s.len)
+    var i = 0
+    while i < s.len { push(l, s[i]) i += 1 }
+    return l
+}
+
+# ── 列表工具四件套（reverse / index_of / contains / unique）─────────
+# 写待办清单、通讯录这类程序最常用的查找与整理。
+
+# 原地反转：i、j 对向交换，到中间停。
+fn reverse(l: *List) {
+    var i = 0
+    var j = l.n - 1
+    while i < j {
+        var t = l.d[i]
+        l.d[i] = l.d[j]
+        l.d[j] = t
+        i += 1
+        j -= 1
+    }
+}
+
+# 查元素下标，找不到返回 -1（和 str.index_of 一致）。
+fn index_of(l: *List, v: int) -> int {
+    var i = 0
+    while i < l.n { if l.d[i] == v { return i } i += 1 }
+    return -1
+}
+
+fn contains(l: *List, v: int) -> bool { return index_of(l, v) >= 0 }
+
+# 去重：返回一个新 list，保留每个值的首次出现顺序。
+# O(n²)——通用语言的小 list 够用；要快得用 map 做 seen 集合（map 模块已有）。
+fn unique(l: *List) -> *List {
+    var out = new(l.n)
+    var i = 0
+    while i < l.n {
+        var v = l.d[i]
+        if index_of(out, v) < 0 { push(out, v) }
+        i += 1
+    }
+    return out
+}

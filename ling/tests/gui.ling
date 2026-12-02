@@ -1,0 +1,8 @@
+> gui
+
+= main() int
+  @ w int = gui.window("翎小应用")
+  ! gui.text(w, "你好，我是 Ling GUI 协议")
+  ! gui.number(w, 1234)
+  ! gui.close(w)
+  ^ 0

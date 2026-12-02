@@ -1,0 +1,25 @@
+# 函数、参数、递归
+> io
+
+= 平方(x int) int
+  ^ x * x
+
+= 斐波(n int) int
+  ? n < 2
+    ^ n
+  ^ 斐波(n - 1) + 斐波(n - 2)
+
+= 最大(a int, b int) int
+  ? a > b
+    ^ a
+  \
+    ^ b
+
+= main() int
+  ! io.println(平方(9))
+  ! io.println(最大(17, 42))
+
+  * k in 0..10
+    ! io.println(斐波(k))
+
+  ^ 0

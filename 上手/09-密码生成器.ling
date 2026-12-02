@@ -1,0 +1,28 @@
+> io
+> str
+> rand
+> time
+
+= main() int
+  ! io.println("=== 密码生成器 ===")
+
+  @ rng *rand.Rng = rand.new(time.now_ms())
+  @ chars str = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*"
+
+  @ n int = io.ask_int("密码长度（4-64）：", 12)
+  ? n < 4
+    ! io.println("太短了，至少 4 位")
+    ^ 1
+  \ n > 64
+    ! io.println("太长了，最多 64 位")
+    ^ 1
+
+  @ pwd str = ""
+  @ i int = 0
+  ~ i < n
+    @ idx int = rand.below(rng, chars.len)
+    @ ch str = str.slice(chars, idx, idx + 1)
+    $ pwd = str.concat(pwd, ch)
+    $ i += 1
+  ! io.println("生成密码：" + pwd)
+  ^ 0

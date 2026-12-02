@@ -1,0 +1,174 @@
+# 翎 运行时 · 内存分配器（纯翎实现，两个系统共用一份）
+#
+# WrenOS 的 EL0 没有 mmap/brk，可用内存就是映像里那块 .bss；所以语言堆
+# 从一开始就设计成「静态区上的分配器」，在 Linux 上也照同一套跑。
+# 块布局：[0]=next(*Blk) [8]=size [16..]=给用户的数据。
+# 策略：bump 起步 + 首次适配空闲链表 + 大块尾部分裂。分配即清零。
+
+type Blk = struct { next: *Blk, size: int }
+
+let HDR = 16
+
+var flist: *Blk = null       # 空闲链表
+var bump:  *byte = null      # 未使用区的下一个字节
+var heap_lo: *byte = null
+var heap_hi: *byte = null
+var used_bytes: int = 0
+var alloc_count: int = 0
+var ready: bool = false
+
+fn init() {
+    if ready { return }
+    heap_lo = heap_base()
+    heap_hi = heap_lo + heap_size()
+    bump = heap_lo
+    ready = true
+}
+
+fn zero(p: *void, n: int) {
+    var q: *int = cast(*int, cast(*byte, p))
+    var words = n / 8
+    var i = 0
+    while i < words { q[i] = 0; i += 1 }
+    var tail: *byte = cast(*byte, p) + words * 8
+    var j = 0
+    while j < n % 8 { tail[j] = 0; j += 1 }
+}
+
+fn push_free(b: *Blk) {
+    b.next = flist
+    flist = b
+}
+
+fn alloc(n: int) -> *void {
+    init()
+    if n <= 0 { return null }
+    var need = ((n + 7) / 8) * 8 + HDR
+    var prev: *Blk = null
+    var cur = flist
+    while cur != null {
+        if cur.size >= need {
+            if prev == null { flist = cur.next } else { prev.next = cur.next }
+            var spare = cur.size - need
+            if spare >= HDR + 32 {                 # 剩得多就裂一块回去，别浪费
+                var tail: *Blk = cast(*Blk, cast(*byte, cur) + need)
+                tail.size = spare
+                cur.size = need
+                push_free(tail)
+            }
+            used_bytes += cur.size
+            alloc_count += 1
+            var data: *byte = cast(*byte, cur) + HDR
+            zero(data, cur.size - HDR)
+            return data
+        }
+        prev = cur
+        cur = cur.next
+    }
+    if bump + need > heap_hi { return null }        # 池子见底：返回 null，由 assert 决定去留
+    var blk: *Blk = cast(*Blk, bump)
+    blk.size = need
+    blk.next = null
+    bump = bump + need
+    used_bytes += need
+    alloc_count += 1
+    var d: *byte = cast(*byte, blk) + HDR
+    zero(d, need - HDR)
+    return d
+}
+
+fn free(p: *void) {
+    if p == null { return }
+    var b: *Blk = cast(*Blk, cast(*byte, p) - HDR)
+    if b.size < HDR { return }                      # 明显不是我们的块：拒绝，不写坏链表
+    used_bytes -= b.size
+    push_free(b)
+}
+
+fn realloc(p: *void, old: int, n: int) -> *void {
+    if n <= old { return p }
+    var q = mem.alloc(n)
+    assert(q != null)
+    memcpy(q, p, old)
+    free(p)
+    return q
+}
+
+fn stats() -> int { return used_bytes }
+
+# ---- 编译器会在这些位置调进来（见 src/lingc.c 的 call_runtime）----
+
+type DCell = struct { call: *void, fp: int }
+var g_defer: [1024]byte
+var g_dtop: int = 0
+
+
+fn oob(i: int, n: int) {
+    io.print("下标越界：索引 ")
+    io.print(i)
+    io.print(" 超出长度 ")
+    io.print(n)
+    io.nl()
+    sys.exit(102)
+}
+
+# 带位置的版本：where 是 "文件:行"，由编译器塞进来。老程序仍走上面的 oob。
+fn oob_at(i: int, n: int, where: str) {
+    io.print(where)
+    io.print(": 下标越界：索引 ")
+    io.print(i)
+    io.print(" 超出长度 ")
+    io.print(n)
+    io.nl()
+    sys.exit(102)
+}
+
+# 除数为 0。AArch64 的 sdiv 遇零不陷入、直接给 0 —— 那会悄悄算错，所以编译器
+# 在每次除法/取模前显式判一次零，命中就走到这里。
+fn divz(where: str) {
+    io.print(where)
+    io.print(": 除数为 0（整数除以零没有定义值）")
+    io.nl()
+    sys.exit(106)
+}
+
+fn omem(need: int) {
+    io.print("语言堆不够：需要 ")
+    io.print(need)
+    io.print(" 字节，总共 ")
+    io.print(heap_size())
+    io.print(" 字节（--heap=N 可调）")
+    io.nl()
+    sys.exit(105)
+}
+
+fn nul() {
+    io.print("空指针解引用")
+    io.nl()
+    sys.exit(103)
+}
+
+fn nul_at(where: str) {
+    io.print(where)
+    io.print(": 空指针解引用")
+    io.nl()
+    sys.exit(103)
+}
+
+fn defer_base() -> int { return g_dtop }
+fn defer_run(base: int) {
+    while g_dtop > base {
+        g_dtop -= 1
+        var cell: *DCell = cast(*DCell, g_defer + g_dtop * 16)
+        var thunk: *void = cell.call
+        var fp: int = cell.fp
+        thunk(fp)
+    }
+}
+fn defer_push(f: *void, fp: int) {
+    if g_dtop >= 64 { io.print("defer 栈溢出"); io.nl(); sys.exit(104) }
+    var c: *DCell = cast(*DCell, g_defer + g_dtop * 16)
+    c.call = f
+    c.fp = fp
+    g_dtop += 1
+}

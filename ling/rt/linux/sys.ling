@@ -1,0 +1,90 @@
+# 翎 运行时 · Linux/Android 后端（aarch64 调用约定）
+#
+# 号表是 aarch64 的（不是 x86-64！那边 read=0，这里 read=63、write=64，
+# 0 号在 aarch64 上是 io_setup —— 拿错表会「调用成功但什么也没读到」）。
+#
+# Linux 的约定与 WrenOS 完全不同：svc #0，调用号在 x8；参数 x0..x5；
+# 而且 write 吃 (fd, buf, len) 三段、不需要 NUL 结尾。差异全部收在
+# 这个文件里 —— 上层的 io.print / mem.alloc 在两个系统上是同一份代码。
+
+let NR_getpid   = 172
+let NR_openat   = 56
+let NR_read     = 63
+let NR_write    = 64
+let NR_close    = 57
+let NR_exit     = 94
+let NR_yield    = 124
+let NR_clock    = 113
+let NR_uname    = 160
+let AT_FDCWD    = -100
+let O_RDONLY    = 0
+let CLOCK_MONO  = 1
+let NR_nanosleep = 35
+
+var ts: [16]int              # clock_gettime 的 timespec：秒 + 纳秒
+var ub: [390]byte            # struct utsname：5 * 65 字节
+
+fn write(fd: int, p: *byte, n: int) -> int {
+    return sys_raw(NR_write, fd, p, n)
+}
+fn write_str(s: str) -> int { return write(1, s.data, s.len) }
+
+fn exit(code: int) {
+    sys_raw(NR_exit, code)
+    while true { }
+}
+
+fn getpid() -> int { return sys_raw(NR_getpid) }
+fn yield()         { sys_raw(NR_yield) }
+
+// 从标准输入读一段（fd=0）。返回实际读到的字节数，0 表示输入结束（EOF），负数出错。
+fn read_stdin(buf: *byte, n: int) -> int {
+    return sys_raw(NR_read, 0, buf, n)
+}
+
+fn read_file(path: str, buf: *byte, n: int) -> int {    var fd = sys_raw(NR_openat, AT_FDCWD, path.data, O_RDONLY, 0)
+    if fd < 0 { return -1 }
+    var got = sys_raw(NR_read, fd, buf, n)
+    sys_raw(NR_close, fd)
+    if got < 0 { return -1 }
+    return got
+}
+
+# Linux 有单调时钟：直接给出真实毫秒数（WrenOS 后端返回 -1）
+fn uptime_ms() -> int {
+    var ok = sys_raw(NR_clock, CLOCK_MONO, addr_of(ts[0]))
+    if ok != 0 { return -1 }
+    return ts[0] * 1000 + ts[1] / 1000000
+}
+
+fn uname(out: *byte) -> int { return sys_raw(NR_uname, out) }
+
+# 内核名字：uname 的第一段就是 sysname
+fn sysname() -> str {
+    var ok = uname(ub)
+    if ok != 0 { return "unknown" }
+    var n = 0
+    while n < 64 { if ub[n] == 0 { break } n += 1 }
+    return str.from_bytes(ub, n)
+}
+
+# aarch64 Linux 没有 fork(2)，只有 clone(2)；翎 v1 不在用户态复刻那套
+# 参数，所以这里明确「不支持」，而不是假装支持。
+fn unsupported() -> int { return -1 }
+fn fork() -> int { return unsupported() }
+fn spawn(path: str) -> int { return unsupported() }
+fn wait(st: *int) -> int { return unsupported() }
+fn kill(pid: int, sig: int) -> int { return unsupported() }
+fn signal(sig: int, h: int) -> int { return unsupported() }
+fn sigreturn(pc: int) -> int { return unsupported() }
+fn has_files() -> bool { return true }
+fn open(path: str, flags: int) -> int { return sys_raw(NR_openat, AT_FDCWD, path.data, flags, 0) }
+fn close(fd: int) -> int { return sys_raw(NR_close, fd) }
+
+fn sleep_ms(ms: int) -> int {
+    ts[0] = ms / 1000
+    ts[1] = (ms % 1000) * 1000000
+    return sys_raw(NR_nanosleep, addr_of(ts[0]), 0, 0, 0)
+}
+
+fn init() { }

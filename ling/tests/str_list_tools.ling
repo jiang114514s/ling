@@ -1,0 +1,50 @@
+> io
+> str
+> list
+
+# 字符串与列表工具函数回归（lower/replace/split + reverse/index_of/contains/unique）
+= main() int
+  ! io.println(str.lower("Hello WORLD"))
+  ! io.println(str.upper("hello"))
+  ! io.println(str.replace("a-b-c", "-", "+"))
+  ! io.println(str.replace("hello world", "world", "翎"))
+  ! io.println(str.replace("abc", "", "x"))
+  ! io.println(str.replace("abc", "xyz", "q"))
+
+  @ parts *list.List = str.split("a,b,c,d", ",")
+  ! io.println(str.num(list.len(parts)))
+  ! io.println(cast(str, list.get(parts, 0)))
+  ! io.println(cast(str, list.get(parts, 3)))
+
+  @ one *list.List = str.split("solo", ",")
+  ! io.println(str.num(list.len(one)))
+  ! io.println(cast(str, list.get(one, 0)))
+
+  @ ws *list.List = str.split("one two three", " ")
+  ! io.println(str.num(list.len(ws)))
+  ! io.println(cast(str, list.get(ws, 1)))
+
+  @ nums *list.List = list.new(8)
+  ! list.push(nums, 5)
+  ! list.push(nums, 3)
+  ! list.push(nums, 8)
+  ! list.push(nums, 1)
+  ! list.push(nums, 9)
+  ! list.reverse(nums)
+  ! io.println(list.to_str(nums))
+  ! io.println(list.index_of(nums, 8))
+  ! io.println(list.index_of(nums, 100))
+  ! io.println(list.contains(nums, 9))
+  ! io.println(list.contains(nums, 42))
+
+  @ dups *list.List = list.new(8)
+  ! list.push(dups, 3)
+  ! list.push(dups, 1)
+  ! list.push(dups, 3)
+  ! list.push(dups, 2)
+  ! list.push(dups, 1)
+  ! list.push(dups, 3)
+  ! list.push(dups, 2)
+  @ u *list.List = list.unique(dups)
+  ! io.println(list.to_str(u))
+  ^ 0

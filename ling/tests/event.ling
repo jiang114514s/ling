@@ -1,0 +1,26 @@
+> io
+> event
+
+= on_event(kind: int, value: int)
+  ! io.println("事件 kind=" + str.num(kind) + " value=" + str.num(value))
+
+= on_repeat(kind: int, value: int)
+  ! io.println("周期 kind=" + str.num(kind) + " value=" + str.num(value))
+
+= main() int
+  @ q *event.Queue = event.queue(1)
+  ! event.add(q, 130, 2, 30, on_event)
+  ! event.add(q, 110, 1, 10, on_event)
+  @ id int = event.every(q, 50, 50, 9, 7, on_repeat)
+  @ id2 int = event.every(q, 220, 50, 8, 6, on_repeat)
+  ! io.println("fired=" + str.num(event.poll(q, 105)))
+  ! io.println("fired=" + str.num(event.poll(q, 120)))
+  ! io.println("cancelled=" + str.num(event.cancel(q, id2)))
+  ! io.println("fired=" + str.num(event.poll(q, 200)))
+  ! io.println("cancelled_again=" + str.num(event.cancel(q, id2)))
+  ! io.println("cancelled_live=" + str.num(event.cancel(q, id)))
+  ! io.println("fired=" + str.num(event.poll(q, 260)))
+  ! io.println("alive=" + str.num(event.alive(q)))
+  ! io.println("left=" + str.num(event.len(q)))
+  ! event.free(q)
+  ^ 0

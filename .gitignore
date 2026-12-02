@@ -1,0 +1,26 @@
+# 构建产物（编译器、目标文件、交叉编译中间物）
+ling/build/
+build/
+*.o
+*.ling.o
+*.app
+*.macho
+*.exe
+
+# 在 Windows 上跑门禁时产生的目录
+out_win/
+build/_win_check/
+build/_sign_check/
+build/cases_run/
+build/probe_cases/
+.harness/
+
+# 会话备份（不该发布：里面是聊天与缓存对象）
+.backup/
+
+# Python
+__pycache__/
+*.pyc
+
+# 发布打包的中间物
+*.tar.gz

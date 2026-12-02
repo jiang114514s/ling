@@ -1,0 +1,73 @@
+# 翎 · 数值：只有整数的世界里把这几件事做扎实
+fn abs(x: int) -> int { return x < 0 ? -x : x }
+fn sign(x: int) -> int { if x > 0 { return 1 } if x < 0 { return -1 } return 0 }
+fn min(a: int, b: int) -> int { return a < b ? a : b }
+fn max(a: int, b: int) -> int { return a > b ? a : b }
+fn clamp(x: int, lo: int, hi: int) -> int { return min(max(x, lo), hi) }
+
+fn pow(base: int, e: int) -> int {
+    var r = 1
+    var b = base
+    var n = e
+    while n > 0 {
+        if (n & 1) != 0 { r = r * b }
+        b = b * b
+        n = n >> 1
+    }
+    return r
+}
+
+fn gcd(a: int, b: int) -> int {
+    var x = abs(a)
+    var y = abs(b)
+    while y != 0 { var t = x % y x = y y = t }
+    return x
+}
+fn lcm(a: int, b: int) -> int {
+    if a == 0 or b == 0 { return 0 }
+    return abs(a / gcd(a, b) * b)
+}
+
+# 向下取整除（跟 / 的回零截断不同，负数才有区别）
+fn floordiv(a: int, b: int) -> int {
+    var q = a / b
+    if (a % b) != 0 and ((a < 0) != (b < 0)) { q -= 1 }
+    return q
+}
+fn mod(a: int, b: int) -> int {
+    var r = a % b
+    if r < 0 { r += abs(b) }
+    return r
+}
+
+fn isqrt(n: int) -> int {
+    if n < 0 { return -1 }
+    if n < 2 { return n }
+    var x = n
+    var y = (x + 1) / 2
+    while y < x { x = y y = (x + n / x) / 2 }
+    return x
+}
+
+fn is_prime(n: int) -> bool {
+    if n < 2 { return false }
+    if n < 4 { return true }
+    if n % 2 == 0 { return false }
+    var i = 3
+    while i * i <= n {
+        if n % i == 0 { return false }
+        i += 2
+    }
+    return true
+}
+
+fn count_primes(n: int) -> int {
+    var c = 0
+    for i in 2..n + 1 { if is_prime(i) { c += 1 } }
+    return c
+}
+
+# 定长指数滑动平均：演示纯整数运算的稳
+fn ewma(prev: int, sample: int, alpha_pct: int) -> int {
+    return prev + (sample - prev) * alpha_pct / 100
+}

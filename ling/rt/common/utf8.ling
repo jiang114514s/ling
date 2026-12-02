@@ -1,0 +1,232 @@
+# 翎 运行时 · UTF-8（中文优先的语言，字符串不能只会按字节数）
+#
+# 背景：str 的 .len 是**字节数**。中文一个字占 3 字节，所以
+#   str.slice(s, 0, 3) 只切出第一个字，str.slice(s, 0, 2) 会把汉字劈成半个。
+# 这个模块提供「按字符」的视角：数字符、按字符切、字符↔字节偏移互转、显示宽度。
+#
+# 约定：字符索引 i 是**码点序号**（0 起），越界返回 -1 或空串，不 panic ——
+# 文本处理里「越界」太常见，不该让调用方每次都先判边界。
+
+import "str"
+import "bytes"
+import "list"
+import "mem"
+
+# 一个 UTF-8 序列的字节数：只看首字节。非法首字节返回 0。
+fn seq_len(b: byte) -> int {
+    if b < 0x80 { return 1 }
+    if b >= 0xC2 && b <= 0xDF { return 2 }
+    if b >= 0xE0 && b <= 0xEF { return 3 }
+    if b >= 0xF0 && b <= 0xF4 { return 4 }
+    return 0
+}
+
+# 续字节判定：0b10xxxxxx
+fn is_cont(b: byte) -> bool { return (b & 0xC0) == 0x80 }
+
+# 位置 i 处**实际**该吃几个字节：首字节说 3 字节，但后面断了/不是续字节，
+# 就得按实际能吃的算。不这么钳，解码会读到字符串 NUL 之后去（越界读堆）。
+fn seq_at(s: str, i: int) -> int {
+    if i < 0 || i >= s.len { return 0 }
+    var l = seq_len(s.data[i])
+    if l <= 0 { return 1 }                 # 非法首字节：当单字节
+    if i + l > s.len { return s.len - i }  # 尾巴被截断：按剩下的字节算
+    var k = 1
+    while k < l {
+        if !is_cont(s.data[i + k]) { return 1 }   # 续字节不对：当单字节
+        k += 1
+    }
+    return l
+}
+
+# 字节偏移 → 字符序号
+fn char_index(s: str, byteoff: int) -> int {
+    var i = 0
+    var n = 0
+    while i < s.len {
+        if i >= byteoff { return n }
+        var l = seq_at(s, i)
+        if l <= 0 { l = 1 }
+        i += l
+        n += 1
+    }
+    return n
+}
+
+# 字符序号 → 字节偏移（越界返回 s.len，便于直接拿去当切片端点）
+fn byte_of_char(s: str, ci: int) -> int {
+    if ci <= 0 { return 0 }
+    var i = 0
+    var n = 0
+    while i < s.len && n < ci {
+        var l = seq_at(s, i)
+        if l <= 0 { l = 1 }
+        i += l
+        n += 1
+    }
+    return i
+}
+
+# 字符个数（码点数）。残缺序列各算一个字符，不吞。
+fn chars(s: str) -> int { return char_index(s, s.len) }
+
+# 从**字节偏移**直接解出码点（越界返回 -1）。
+# 有它才能一遍扫完：别用 char_at(byte_of_char(...)) 那种两趟写法，
+# 在循环里会退化成 O(n²)。
+fn cp_at_byte(s: str, off: int) -> int {
+    if off < 0 || off >= s.len { return -1 }
+    var b = s.data[off]
+    var l = seq_at(s, off)
+    if l == 1 { return b }
+    if l == 2 { return ((b & 0x1F) << 6) | (s.data[off+1] & 0x3F) }
+    if l == 3 {
+        return ((b & 0x0F) << 12) | ((s.data[off+1] & 0x3F) << 6) | (s.data[off+2] & 0x3F)
+    }
+    if l == 4 {
+        return ((b & 0x07) << 18) | ((s.data[off+1] & 0x3F) << 12)
+             | ((s.data[off+2] & 0x3F) << 6) | (s.data[off+3] & 0x3F)
+    }
+    return -1
+}
+
+# 第 i 个字符的码点值（越界返回 -1）
+fn char_at(s: str, ci: int) -> int { return cp_at_byte(s, byte_of_char(s, ci)) }
+
+# 按**字符**切片（不是字节）：from 含、to 不含。端点自动钳到合法范围。
+fn char_slice(s: str, from: int, to: int) -> str {
+    var n = chars(s)
+    var a = from
+    var b = to
+    if a < 0 { a = 0 }
+    if b > n { b = n }
+    if b < a { b = a }
+    var ba = byte_of_char(s, a)
+    var bb = byte_of_char(s, b)
+    return str.slice(s, ba, bb)
+}
+
+# 前 n 个字符 / 后 n 个字符
+fn first(s: str, n: int) -> str { return char_slice(s, 0, n) }
+fn last(s: str, n: int) -> str { return char_slice(s, chars(s) - n, chars(s)) }
+
+# 取第 i 个字符（返回单字符的 str，越界返回空串）
+fn nth(s: str, ci: int) -> str { return char_slice(s, ci, ci + 1) }
+
+# 逐字符遍历：把每个字符交给回调。回调签名 fn(*void, str) -> void，
+# 第二个参数是单字符 str（堆分配，简单但慢；够用）。
+fn each(s: str, ctx: *void, f: *void) {
+    var i = 0
+    while i < s.len {
+        var l = seq_at(s, i)
+        if l <= 0 { l = 1 }
+        var c = str.slice(s, i, i + l)
+        f(ctx, c)
+        i += l
+    }
+}
+
+# 按 UTF-8 空白（空格/制表/换行/回车 + 全角空格 U+3000）分词，
+# 返回 list（元素是 str 头指针，按运行时约定存成 int；用 word_at 取回来）。
+# 中文不需要分词算法，这里只按空白切。
+fn words(s: str) -> *list.List {
+    var out = list.new(8)
+    var i = 0
+    while i < s.len {
+        # 跳空白
+        var b = s.data[i]
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            i += 1
+            continue
+        }
+        if b == 0xE3 && i + 2 < s.len && s.data[i+1] == 0x80 && s.data[i+2] == 0x80 {
+            i += 3                      # 全角空格 U+3000
+            continue
+        }
+        var start = i
+        while i < s.len {
+            var c = s.data[i]
+            if c == 32 || c == 9 || c == 10 || c == 13 { break }
+            if c == 0xE3 && i + 2 < s.len && s.data[i+1] == 0x80 && s.data[i+2] == 0x80 { break }
+            var l = seq_at(s, i)
+            if l <= 0 { l = 1 }
+            i += l
+        }
+        list.push(out, cast(int, str.slice(s, start, i)))
+    }
+    return out
+}
+
+# 取第 i 个词（配合 words 用）
+fn word_at(l: *list.List, i: int) -> str { return cast(str, list.get(l, i)) }
+
+# 显示宽度：ASCII 1 列，CJK（汉字/假名/全角）2 列，其余按 1 列算。
+# 终端里对齐中文必须用它，不能用 .len（那是字节数）也不用 chars()（汉字是 2 列）。
+fn width(s: str) -> int {
+    var w = 0
+    var i = 0
+    while i < s.len {
+        var l = seq_at(s, i)
+        if l <= 0 { l = 1 }
+        if is_wide(cp_at_byte(s, i)) { w += 2 } else { w += 1 }
+        i += l
+    }
+    return w
+}
+
+fn is_wide(cp: int) -> bool {
+    if cp < 0x1100 { return false }
+    # 常见全角区段：CJK 标点、假名、汉字、全角形式、CJK 扩展 A
+    if cp >= 0x1100 && cp <= 0x115F { return true }      # 谚文字母
+    if cp >= 0x2E80 && cp <= 0x303E { return true }      # CJK 部首/标点
+    if cp >= 0x3041 && cp <= 0x33FF { return true }      # 假名/CJK 兼容
+    if cp >= 0x3400 && cp <= 0x4DBF { return true }      # 扩展 A
+    if cp >= 0x4E00 && cp <= 0x9FFF { return true }      # 基本汉字
+    if cp >= 0xA000 && cp <= 0xA4CF { return true }      # 彝文
+    if cp >= 0xAC00 && cp <= 0xD7A3 { return true }      # 谚文音节
+    if cp >= 0xF900 && cp <= 0xFAFF { return true }      # CJK 兼容汉字
+    if cp >= 0xFE30 && cp <= 0xFE6F { return true }      # CJK 兼容形式
+    if cp >= 0xFF00 && cp <= 0xFF60 { return true }      # 全角 ASCII
+    if cp >= 0xFFE0 && cp <= 0xFFE6 { return true }
+    if cp >= 0x20000 && cp <= 0x3FFFD { return true }    # 扩展 B 以上
+    return false
+}
+
+# 按显示宽度补空格（终端表格对齐用）：w 是目标列数
+fn pad_width(s: str, w: int) -> str {
+    var cur = width(s)
+    if cur >= w { return s }
+    return str.concat(s, str.repeat_char(32, w - cur))
+}
+
+# 是否全是 ASCII（快速判断「要不要走 UTF-8 逻辑」）
+fn is_ascii(s: str) -> bool {
+    var i = 0
+    while i < s.len { if s.data[i] >= 0x80 { return false } i += 1 }
+    return true
+}
+
+# 把码点编成 UTF-8（追加到 bytes 上）——给需要手写编码的场合
+fn encode(cp: int, out: *bytes.Buf) {
+    if cp < 0x80 {
+        bytes.put(out, cp)
+    } elif cp < 0x800 {
+        bytes.put(out, 0xC0 | (cp >> 6))
+        bytes.put(out, 0x80 | (cp & 0x3F))
+    } elif cp < 0x10000 {
+        bytes.put(out, 0xE0 | (cp >> 12))
+        bytes.put(out, 0x80 | ((cp >> 6) & 0x3F))
+        bytes.put(out, 0x80 | (cp & 0x3F))
+    } else {
+        bytes.put(out, 0xF0 | (cp >> 18))
+        bytes.put(out, 0x80 | ((cp >> 12) & 0x3F))
+        bytes.put(out, 0x80 | ((cp >> 6) & 0x3F))
+        bytes.put(out, 0x80 | (cp & 0x3F))
+    }
+}
+
+# 单码点 → 单字符 str
+fn chr(cp: int) -> str {
+    var b = bytes.new(4)
+    encode(cp, b)
+    return bytes.to_str(b)
+}

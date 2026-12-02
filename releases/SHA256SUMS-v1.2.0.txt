@@ -1,0 +1,2 @@
+c5c0cbb74f19af25f1e7cda36925cbdf2f9fbcfc05d3519807247b0b69325b6c  ling-v1.2.0-aarch64-linux.tar.gz
+2437919967003e22723b3eb62d1430f64351f1e32e8dd8bba2138e0c9c33c6a7  ling-v1.2.0-src.tar.gz

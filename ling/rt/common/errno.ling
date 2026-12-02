@@ -1,0 +1,85 @@
+# 翎 运行时 · 错误码到文本
+#
+# ROADMAP 里点名缺的一块。sys 后端返回的错误一律是「负数 errno」，
+# 上层只看得到 -2、-13 这种数字。这里把它翻成人话。
+#
+# 立场：**不做 i18n 框架**。错误文本只给开发者看，中文写死就够。
+# 真要本地化，那是应用层的事，不该塞进运行时。
+
+import "str"
+
+# Linux/Android 的 errno（正数形式，调用方传负数或正数都收）
+fn of_errno(e: int) -> str {
+    var n = e
+    if n < 0 { n = -n }
+    if n == 0 { return "成功" }
+    if n == 1 { return "不允许的操作" }
+    if n == 2 { return "文件或目录不存在" }
+    if n == 3 { return "没有这个进程" }
+    if n == 4 { return "系统调用被中断" }
+    if n == 5 { return "输入输出错误" }
+    if n == 6 { return "没有这个设备" }
+    if n == 7 { return "参数列表太长" }
+    if n == 9 { return "错误的文件描述符" }
+    if n == 11 { return "资源暂时不可用（重试即可）" }
+    if n == 12 { return "内存不足" }
+    if n == 13 { return "权限不足" }
+    if n == 14 { return "错误的地址" }
+    if n == 16 { return "设备或资源忙" }
+    if n == 17 { return "文件已存在" }
+    if n == 18 { return "跨设备链接" }
+    if n == 19 { return "没有这个设备" }
+    if n == 20 { return "不是目录" }
+    if n == 21 { return "是目录" }
+    if n == 22 { return "参数无效" }
+    if n == 23 { return "文件表溢出" }
+    if n == 24 { return "打开的文件太多" }
+    if n == 26 { return "文本文件忙" }
+    if n == 27 { return "文件太大" }
+    if n == 28 { return "设备空间不足" }
+    if n == 29 { return "非法定位" }
+    if n == 30 { return "只读文件系统" }
+    if n == 31 { return "链接数过多" }
+    if n == 32 { return "管道破裂" }
+    if n == 33 { return "数值超出范围" }
+    if n == 34 { return "数值结果超出范围" }
+    if n == 36 { return "文件名太长" }
+    if n == 38 { return "函数未实现" }
+    if n == 39 { return "目录非空" }
+    if n == 40 { return "符号链接层数过多" }
+    if n == 95 { return "操作不被支持" }
+    if n == 98 { return "地址已被占用" }
+    if n == 101 { return "网络不可达" }
+    if n == 110 { return "连接超时" }
+    if n == 111 { return "连接被拒绝" }
+    if n == 113 { return "没有到主机的路由" }
+    return "未知错误"
+}
+
+# 带编号的完整形式，日志里好用
+fn describe(e: int) -> str {
+    return str.cat3("错误 ", str.num(e), "：") + of_errno(e)
+}
+
+# 判断一个返回值是不是错误（sys 层约定：负数即错）
+fn is_err(v: int) -> bool { return v < 0 }
+
+# 把「负数 errno」或「0 表示成功」统一成可读文本
+fn check(v: int) -> str {
+    if v >= 0 { return "成功" }
+    return of_errno(v)
+}
+
+# 哨兵常量，省得在代码里散落魔数
+let OK = 0
+let ENOENT = 2
+let EINTR = 4
+let EIO = 5
+let EAGAIN = 11
+let ENOMEM = 12
+let EACCES = 13
+let EEXIST = 17
+let EINVAL = 22
+let ENOSPC = 28
+let EPIPE = 32
+let ENOSYS = 38

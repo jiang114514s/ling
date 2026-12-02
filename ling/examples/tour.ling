@@ -1,0 +1,128 @@
+# 翎 · 教程示范程序：每一段对应 docs/TUTORIAL.md 的一课，可直接跑
+import "io"
+import "str"
+import "math"
+import "bytes"
+import "path"
+import "map"
+import "list"
+import "sort"
+import "json"
+
+type Book = struct { title: str, pages: int, done: bool }
+
+fn banner(t: str) { io.println("\n── " + t + " " + str.repeat_char('-', math.max(0, 26 - t.len * 2))) }
+
+fn main() -> int {
+    io.println("@@LING-BEGIN@@")        # 跨系统逐字比对的哨兵（见 scripts/cross_check.sh）
+    banner("1 变量与类型")
+    let answer = 42                 # let 不可再赋值
+    var tries = 0
+    var flag = true
+    var initial = 'L'               # 字符字面量 = 一个字节值（多字节中文请用字符串）
+    io.println(initial)
+    io.println(answer)
+    io.println(tries)
+    io.println(flag)
+    io.println("严格 bool：if answer { } 会编译失败，必须写 answer != 0")
+    var as_byte = cast(byte, answer)
+    io.println(as_byte)
+
+    banner("2 控制流")
+    var sum = 0
+    for i in 0..11 by 2 { sum += i }
+    io.println(sum)
+    var n = 0
+    while true {
+        n += 1
+        if n % 3 == 0 { continue }
+        if n > 10 { break }
+    }
+    io.println(n)
+
+    banner("3 函数 / 重载 / 函数指针")
+    io.println(双(21))
+    io.println(双("翎"))
+    var f: *void = 双_int           # 函数名当值 = 函数地址（fnptr）
+    io.println(f(100))
+
+    banner("4 字符串与切片")
+    var s = "翎 language"
+    io.println(s.len)
+    io.println(str.upper(s))
+    io.println(str.slice(s, 0, 3))   # 按字节切：0..3 正好是一个中文字（UTF-8 3 字节）
+    io.println(str.trim("  去空白  "))
+    io.println(str.hex(0xDEADBEEF))
+    var b = bytes.new(8)
+    bytes.put_str(b, "帧:")
+    bytes.put_le32(b, 7)
+    io.println(bytes.len(b))
+
+    banner("5 聚合类型：地址即值，形参传引用")
+    var bk: Book
+    bk.title = "将进酒"
+    bk.pages = 128
+    bk.done = false
+    读完(bk)                         # 传引用：里面改的就是外面这个
+    io.println(bk.done)
+    var shelf = slice(Book, 2)       # 堆上切片，元素是 8 字节对齐的结构体
+    shelf[0].pages = 10
+    io.println(shelf.len)
+
+    banner("6 集合与算法")
+    var words = map.new(8)
+    var text = "ab ab cd ab cd ef"
+    var i = 0
+    while i < text.len {
+        if i + 2 <= text.len {
+            var w = str.slice(text, i, i + 2)
+            map.put(words, str.hash(w), map.get(words, str.hash(w)) + 1)
+        }
+        i += 3
+    }
+    io.println(map.len(words))
+    var l = list.new(4)
+    for k in 0..10 { list.push(l, math.abs(9 - 2 * k)) }
+    sort.sort(l, sort.cmp_int)
+    io.println(list.get(l, 0) + list.get(l, 9))
+
+    banner("7 JSON：零泛型也能表达树")
+    var root = json.jobj()
+    json.set(root, "名字", json.jstr("翎"))
+    json.set(root, "页数", json.jnum(128))
+    var tags = json.jarr()
+    json.push(tags, json.jstr("os"))
+    json.push(tags, json.jbool(true))
+    json.set(root, "tags", tags)
+    var txt = json.dump(root)
+    io.println(txt)
+    var back = json.parse(txt)
+    io.println(json.dig(back, "页数").num)
+
+    banner("8 defer：函数退出时倒序结算")
+    关资源()
+    io.print(dtrace) io.nl()
+
+    banner("9 运行时自查（持久：二进制知道自己用了哪些库）")
+    # 依赖指纹里有 target=os 名字，属于系统相关行 —— 这里只印「有几条」，
+    # 让 tour 的输出在六个目标上可比（想看差异探针跑 examples/clock.ling）
+    io.println("依赖条目=" + str.num(str.count_of(ling_deps(), 10)))
+    io.println("sizeof(int)=" + str.num(sizeof(int)) + " sizeof(Book)=" + str.num(sizeof(Book))
+               + " sizeof(*int)=" + str.num(sizeof(*int)))
+    io.println("@@LING-END@@")
+    return 0
+}
+
+var dtrace = ""
+
+fn 双(x: int) -> int { return x * 2 }
+fn 双(s: str) -> str { return s + s }
+fn 双_int(x: int) -> int { return x * 2 }
+fn 读完(b: Book) { b.done = true }
+fn 关资源() {
+    defer dtrace = dtrace + "释放B "
+    {
+        defer dtrace = dtrace + "释放A "
+        dtrace = dtrace + "干活 "
+    }
+}

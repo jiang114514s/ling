@@ -1,0 +1,2 @@
+644446e8da7a8488026a8fce793754b2fd03eec95e3c6550bc9e01c2210c7d31  ling-v1.3.0-aarch64-linux.tar.gz
+f2a1e1b1ee743d88724c4fe6cf1053eedbc5886502bce805e8792ac2bec29a12  ling-v1.3.0-src.tar.gz

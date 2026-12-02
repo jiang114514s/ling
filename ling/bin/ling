@@ -1,0 +1,96 @@
+#!/bin/sh
+# ling — 翎的统一入口（编译 / 直接跑 / 上 WrenOS / 回归）
+#
+#   ling run  x.ling          本机（Android/Linux）编译并运行
+#   ling build x.ling [-t 目标]  只编译，产物在 x.<目标>.o
+#   ling wren  x.ling         丢进 QEMU 里的 WrenOS 真跑，打串口
+#   ling test                全量回归（6 目标编译 + 容器校验 + 输出比对）
+#   ling disasm x.ling.o      反汇编（借 objdump，看生成的机器码）
+#   ling enc                 机器码编码器与 GNU as 的对照测试
+#   ling deps  x.ling        列出解析到的模块 + 包版本 + 源内容指纹
+#   ling install <dir>       把一个包目录装进 ~/.ling/lib（LINGPATH 会找到它）
+#   ling list                列出各处可发现的包
+R=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+export LING_HOME=${LING_HOME:-$R/rt}
+# 三种安装形态都要能认出 lingc：仓库开发态 build/lingc、发行包 bin/lingc、系统安装 /usr/local/bin/lingc
+if [ ! -x "$R/build/lingc" ] && [ ! -x "$R/bin/lingc" ] && ! command -v lingc >/dev/null 2>&1; then
+    sh "$R/scripts/build.sh"
+fi
+. "$R/scripts/lingc_path.sh"      # 挑一个真能执行的 lingc（共享存储没有执行位）
+cmd=${1:-help}
+[ $# -gt 0 ] && shift
+case "$cmd" in
+  run)
+    f=$1; shift
+    [ -f "$f" ] || { echo "找不到 $f"; exit 1; }
+    # 产物必须落在「能执行」的目录：共享存储上的 build/ 跑不了
+    RUNDIR=${TMPDIR:-/tmp}/ling-run; mkdir -p "$RUNDIR"
+    exe="$RUNDIR/$(basename "$f" .ling)"
+    # 文件名之后的参数要原样传给程序（不然程序收不到命令行参数）
+    # 用 -t linux 而不是 -t android：两者共用 rt/linux 后端（lingc.c 目标表里
+    # android 只是 linux 的别名），但 linux 在任何 aarch64 Linux 上都能跑，
+    # 不必先有 Android 才有 -t android 这层概念。
+    "$LINGC" -t linux -o "$exe" "$f" && exec "$exe" "$@"
+    ;;
+  build)
+    exec "$LINGC" "$@"
+    ;;
+  wren)
+    sh "$R/scripts/wrenos-run.sh" "$@"
+    ;;
+  cross)
+    sh "$R/scripts/cross_check.sh" "$@"
+    ;;
+  deps)
+    "$LINGC" --deps "$@" | grep -v "^ling "
+    ;;
+  install)
+    src=$1
+    dst=${LING_INSTALL:-$HOME/.ling/lib}
+    [ -d "$src" ] || { echo "找不到包目录 $src"; exit 1; }
+    mkdir -p "$dst"
+    rm -rf "$dst/$(basename "$src")"
+    cp -a "$src" "$dst/"
+    echo "已安装 $(basename "$src") -> $dst/$(basename "$src")"
+    ;;
+  list)
+    for d in "$R/pkgs" "$R/libs" "${LING_INSTALL:-$HOME/.ling/lib}"; do
+      [ -d "$d" ] || continue
+      echo "# $d"
+      for p in "$d"/*/; do
+        [ -f "$p/pkg.info" ] && sed -n 's/^name = /  /p;s/^version = /@/p' "$p/pkg.info" | paste -sd' ' - || { [ -d "$p" ] && echo "  $(basename "$p")"; }
+      done
+    done
+    ;;
+  test)
+    sh "$R/tests/run.sh"
+    ;;
+  enc)
+    python3 "$R/tools/enc_check.py" "$LINGC"
+    ;;
+  disasm)
+    o=$1
+    [ -f "$o" ] || { echo "找不到产物 $o"; exit 1; }
+    # 反汇编是「看热闹」的可选工具，链路不在编译路径上：
+    # 依次试 仓库脚本 → llvm-objdump → 交叉 objdump → 系统 objdump。
+    for t in "$R/tools/disasm.sh" llvm-objdump aarch64-none-elf-objdump aarch64-linux-gnu-objdump objdump; do
+      if command -v "$t" >/dev/null 2>&1; then exec "$t" -d "$o"; fi
+    done
+    echo "没有可用的反汇编器（装 llvm-objdump 或 binutils-aarch64-linux-gnu）" >&2
+    exit 1
+    ;;
+  fuzz)
+    N=${N:-60}; shift 2>/dev/null || true
+    [ -n "$1" ] && N=$1
+    exec python3 "$R/tools/fuzz_syntax.py" "$N"
+    ;;
+  version)
+    "$LINGC" --version
+    ;;
+  targets)
+    exec "$LINGC" --targets
+    ;;
+  *)
+    sed -n '2,12p' "$0"
+    ;;
+esac

@@ -1,0 +1,38 @@
+> io
+> event
+> time
+> 手机
+> dyn
+
+@ start_ms int = 0
+@ beat_id int = 0
+
+= make_text(kind: int, value: int) str
+  @ t *dyn.Text = dyn.text()
+  ! dyn.add(t, "翎动态事件 #")
+  ! dyn.add_num(t, kind)
+  ! dyn.add(t, " value=")
+  ! dyn.add_num(t, value)
+  @ msg str = dyn.string(t)
+  ! dyn.text_free(t)
+  ^ msg
+
+= show(kind: int, value: int)
+  @ msg str = make_text(kind, value)
+  ! 手机.通知(msg)
+  ! 手机.吐司(msg)
+  ! 手机.震动(80 + kind * 20)
+  ! io.println(msg)
+
+= main() int
+  @ q *event.Queue = event.queue(2)
+  $ start_ms = time.now_ms()
+  $ beat_id = event.every(q, start_ms + 200, 400, 1, 10, show)
+  ! event.add(q, start_ms + 1200, 9, 99, show)
+  ~ event.alive(q) > 0
+    ! event.poll(q, time.now_ms())
+    ? time.now_ms() >= start_ms + 800
+      ! event.cancel(q, beat_id)
+    ! time.sleep_ms(50)
+  ! event.free(q)
+  ^ 0

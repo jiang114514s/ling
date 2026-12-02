@@ -1,0 +1,29 @@
+# 翎 · 系统后端契约：每个 rt/<目标>/sys.ling 都必须提供下列函数与参数个数。
+# 少一个或号数不对，tools/api_check.py 就红 —— 上层 io/fs/args/time 只按这份清单写。
+# 语义差异（比如 WrenOS 只有一个输出流）由后端自己消化，不改签名。
+#
+# 2026-12 补记：read_stdin(2) 是 v1.6.10 加的能力（io.read_line / io.ask /
+# io.ask_int / gui.input 全靠它），五个后端当时都实现了，但漏记在这份契约里，
+# 于是 api_check.py 查不到它 —— 下一个新后端照契约写就会缺这一条，
+# 而且缺了照样全绿，等到运行期 io.ask 才崩。现已补上并纳入检查。
+write(3)
+write_str(1)
+read_stdin(2)
+exit(1)
+getpid(0)
+yield(0)
+read_file(3)
+open(2)
+close(1)
+uptime_ms(0)
+sleep_ms(1)
+uname(1)
+sysname(0)
+spawn(1)
+fork(0)
+wait(1)
+kill(2)
+signal(2)
+sigreturn(1)
+has_files(0)
+init(0)

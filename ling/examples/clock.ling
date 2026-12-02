@@ -1,0 +1,18 @@
+# 系统差异探测器：能问出「我此刻在哪个系统上」
+import "io"
+import "sys"    # sys.getpid / sys.sysname / sys.uptime_ms
+import "mem"
+
+fn main() -> int {
+    io.println("翎 " + os_name() + " 探针")
+    io.print("os_kind        = ") io.println(os_kind())
+    io.print("pid            = ") io.println(sys.getpid())
+    io.print("sysname        = ") io.println(sys.sysname())
+    io.print("uptime_ms      = ") io.println(sys.uptime_ms())
+    io.print("堆大小         = ") io.println(heap_size())
+    io.print("语言堆已用     = ") io.println(mem.stats())
+    io.print("sizeof(int)    = ") io.println(sizeof(int))
+    io.print("sizeof(*int)   = ") io.println(sizeof(*int))
+    io.print("sizeof([]byte) = ") io.println(sizeof([]byte))
+    return 0
+}

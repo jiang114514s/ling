@@ -1,0 +1,5 @@
+> io
+
+= main() int
+  ! io.println("存过了")
+  ^ 0

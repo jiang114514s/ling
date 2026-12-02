@@ -1,0 +1,76 @@
+# 翎 · 路径字符串处理（纯字符串，不碰文件系统）
+import "bytes"
+fn sep() -> str { return "/" }
+
+fn join(a: str, b: str) -> str {
+    if a.len == 0 { return b }
+    if b.len == 0 { return a }
+    if a.data[a.len - 1] == 47 { return a + b }
+    return a + "/" + b
+}
+
+fn basename(p: str) -> str {
+    var i = p.len
+    while i > 0 {
+        i -= 1
+        if p.data[i] == 47 { return str.slice(p, i + 1, p.len) }
+    }
+    return p
+}
+
+fn dirname(p: str) -> str {
+    var i = p.len
+    while i > 0 {
+        i -= 1
+        if p.data[i] == 47 {
+            if i == 0 { return "/" }
+            return str.slice(p, 0, i)
+        }
+    }
+    return "."
+}
+
+fn ext(p: str) -> str {
+    var b = basename(p)
+    var i = b.len
+    while i > 0 {
+        i -= 1
+        if b.data[i] == 46 { return str.slice(b, i + 1, b.len) }
+    }
+    return ""
+}
+
+fn stem(p: str) -> str {
+    var b = basename(p)
+    var i = b.len
+    while i > 0 {
+        i -= 1
+        if b.data[i] == 46 { return str.slice(b, 0, i) }
+    }
+    return b
+}
+
+fn is_abs(p: str) -> bool { return p.len > 0 and p.data[0] == 47 }
+
+fn norm(p: str) -> str {
+    # 折叠重复的 '/' 与结尾斜杠；不做 '..' 解析（那是内核的事）
+    var out = bytes.new(p.len + 1)
+    var i = 0
+    var prev_sep = false
+    while i < p.len {
+        var c = p.data[i]
+        if c == 47 {
+            if !prev_sep { bytes.put(out, 47) }
+            prev_sep = true
+        } else {
+            bytes.put(out, cast(int, c))
+            prev_sep = false
+        }
+        i += 1
+    }
+    if bytes.len(out) > 1 {
+        var s = bytes.to_str(out)
+        if s.data[s.len - 1] == 47 { return str.slice(s, 0, s.len - 1) }
+    }
+    return bytes.to_str(out)
+}

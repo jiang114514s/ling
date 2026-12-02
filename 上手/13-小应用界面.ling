@@ -1,0 +1,27 @@
+> io
+> gui
+> dyn
+
+= main() int
+  @ note int = gui.window("翎记事本")
+  @ stat int = gui.window("统计")
+  ! gui.status(note, "待输入")
+  ! gui.hint(note, "写一句今天要做的事")
+  @ input str = gui.input(note, "记录")
+  ! gui.refresh(note)
+  ? input.len == 0
+    ! gui.text(note, "还没有内容")
+    ! gui.status(note, "空内容")
+  \
+    @ t *dyn.Text = dyn.text()
+    ! dyn.add(t, "已记录：")
+    ! dyn.add(t, input)
+    ! gui.text(note, dyn.string(t))
+    ! dyn.text_free(t)
+    ! gui.status(note, "已保存")
+  ! gui.text(stat, "1")
+  ! gui.status(stat, "记录数")
+  ! gui.refresh(stat)
+  ! gui.close(note)
+  ! gui.close(stat)
+  ^ 0

@@ -1,0 +1,101 @@
+※ 翎 · 中文形式实用示范：文本 → 词频 → 排序 → 对齐表格
+※ 这份文件用的是翎的正式代码形式（中文关键字 + 中文标点 + 的 + 「」），
+※ 文件本身也是中文名：工具链从编译器到打包全链路都吃中文路径。
+
+引入 "io"
+引入 "str"
+引入 "utf8"
+引入 "bytes"
+引入 "list"
+引入 "map"
+引入 "sort"
+
+※ 按字符取词：先把标点换成空格，再按空白切（中文不需要分词算法）
+函数 净化(文本：文本) -> 文本 {
+    可变 出 = bytes.new(文本.len + 8)
+    可变 i = 0
+    当 i < 文本.len {
+        可变 l = utf8.seq_len(文本.data[i])
+        如果 l <= 0 { l = 1 }
+        可变 cp = utf8.cp_at_byte(文本, i)
+        ※ 中文标点与 ASCII 标点都当分隔符
+        如果 是标点(cp) {
+            bytes.put(出, 32)
+        } 否则 {
+            可变 k = 0
+            当 k < l { bytes.put(出, 文本.data[i + k]) k += 1 }
+        }
+        i += l
+    }
+    返回 bytes.to_str(出)
+}
+
+函数 是标点(cp：整数) -> 布尔 {
+    如果 cp == 0x3002 || cp == 0xFF0C || cp == 0x3001 || cp == 0xFF1B { 返回 真 }   ※ 。，、；
+    如果 cp == 0xFF1A || cp == 0xFF01 || cp == 0xFF1F { 返回 真 }                   ※ ：！？
+    如果 cp == 0x21 || cp == 0x2C || cp == 0x2E || cp == 0x3B || cp == 0x3A { 返回 真 }
+    如果 cp == 0x3F || cp == 0x300C || cp == 0x300D { 返回 真 }
+    返回 假
+}
+
+※ 表格：按显示宽度对齐（汉字 2 列，不能用 str.pad）
+函数 行(词：文本, 次数：整数, 占比：整数) -> 文本 {
+    返回 utf8.pad_width(词, 12) + " │ " + utf8.pad_width(str.num(次数), 4)
+         + " │ " + str.num(占比) + "%"
+}
+
+函数 main() -> 整数 {
+    设 原文 = "床前明月光，疑是地上霜。举头望明月，低头思故乡。"
+    设 干净 = 净化(原文)
+    可变 词列 = utf8.words(干净)
+
+    ※ 统计词频：map 的键是 str.hash（int），值是次数
+    可变 表 = map.new(16)
+    可变 去重 = map.new(16)
+    可变 顺序 = list.new(8)
+    可变 i = 0
+    当 i < list.len(词列) {
+        可变 词 = utf8.word_at(词列, i)
+        可变 h = str.hash(词)
+        如果 !map.has(去重, h) {
+            map.put(去重, h, 1)
+            list.push(顺序, cast(int, 词))
+        }
+        map.put(表, h, map.get(表, h) + 1)
+        i += 1
+    }
+
+    io.println("原文：" + 原文)
+    io.println("字符数：" + str.num(utf8.chars(原文))
+               + "  显示宽度：" + str.num(utf8.width(原文))
+               + "  词数：" + str.num(list.len(词列))
+               + "  不同词：" + str.num(map.len(表)))
+    io.println("")
+
+    ※ 排序：按次数从大到小（次数存成 (次数*1000 + 序号) 以便区分同频词）
+    可变 次数列 = list.new(8)
+    可变 j = 0
+    当 j < list.len(顺序) {
+        可变 词 = cast(str, list.get(顺序, j))
+        可变 次数 = map.get(表, str.hash(词))
+        list.push(次数列, 次数 * 1000 + j)
+        j += 1
+    }
+    sort.sort(次数列, sort.cmp_desc)
+
+    io.println(utf8.pad_width("词", 12) + " │ " + utf8.pad_width("次数", 4) + " │ 占比")
+    io.println(str.repeat("─", 32))
+    可变 已印 = 0
+    可变 k = 0
+    当 k < list.len(次数列) && 已印 < 5 {
+        可变 打包 = list.get(次数列, k)
+        可变 次数 = 打包 / 1000
+        可变 序号 = 打包 % 1000
+        可变 词 = cast(str, list.get(顺序, 序号))
+        可变 占比 = 次数 * 100 / list.len(词列)
+        io.println(行(词, 次数, 占比))
+        已印 += 1
+        k += 1
+    }
+    返回 0
+}

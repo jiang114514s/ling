@@ -1,0 +1,42 @@
+# 翎 · 时间：只有内核愿意给的那部分，不给的就说 -1
+import "mem"
+fn uptime_ms() -> int { return sys.uptime_ms() }
+fn now_ms() -> int { return sys.uptime_ms() }
+fn elapsed_str(t: *Timer) -> str { return hms(elapsed(t)) }
+fn sleep_ms(ms: int) -> int { return sys.sleep_ms(ms) }
+
+# 把毫秒拆成 h:m:s.mmm —— 打印用的穷办法，不引浮点
+fn hms(ms: int) -> str {
+    var neg = ms < 0
+    var x = ms
+    if neg { x = -x }
+    var h = x / 3600000
+    var m = (x / 60000) % 60
+    var s = (x / 1000) % 60
+    var out = pad2(h) + ":" + pad2(m) + ":" + pad2(s) + "." + padn(x % 1000, 3)
+    return neg ? "-" + out : out
+}
+
+fn pad2(v: int) -> str { return padn(v, 2) }
+fn padn(v: int, w: int) -> str { return str.pad0(str.num(v), w) }
+
+# 简易计时器：start 之后 stop 拿到毫秒差（不支持时钟的系统返回 -1）
+type Timer = struct { t0: int, t1: int }
+
+fn timer() -> *Timer {
+    var t: *Timer = mem.alloc(16)
+    assert(t != null)
+    t.t0 = 0 t.t1 = 0
+    return t
+}
+fn start(t: *Timer) { t.t0 = sys.uptime_ms() }
+fn stop(t: *Timer) -> int {
+    t.t1 = sys.uptime_ms()
+    if t.t0 < 0 or t.t1 < 0 { return -1 }
+    return t.t1 - t.t0
+}
+fn elapsed(t: *Timer) -> int {
+    var now = sys.uptime_ms()
+    if t.t0 < 0 or now < 0 { return -1 }
+    return now - t.t0
+}

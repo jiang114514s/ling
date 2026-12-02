@@ -1,0 +1,32 @@
+# 读命令行参数、读文件、统计
+> io
+> fs
+> args
+> str
+> mem
+
+= main() int
+  ? args.user_count() < 1
+    ! io.println("用法：ling run 07-命令行与文件.ling <文件路径>")
+    ^ 1
+
+  @ 路径 str = args.get(0)
+  @ 缓冲 *byte = mem.alloc(65536)
+  @ 长度 int = fs.read(路径, 缓冲, 65536)
+  ? 长度 <= 0
+    ! io.println("读不到这个文件")
+    ^ 1
+
+  @ 内容 str = str.from_bytes(缓冲, 长度)
+  @ 行数 int = 1
+  @ i int = 0
+  ~ i < 长度
+    ? 内容.data[i] == 10
+      $ 行数 = 行数 + 1
+    $ i = i + 1
+
+  ! io.println("字节数")
+  ! io.println(长度)
+  ! io.println("行数")
+  ! io.println(行数)
+  ^ 0

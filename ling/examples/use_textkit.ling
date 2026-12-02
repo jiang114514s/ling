@@ -1,0 +1,19 @@
+import "io"
+import "textkit"
+import "textkit.csv"
+import "str"
+import "list"
+
+fn main() -> int {
+  io.println(textkit.version())
+  io.println(textkit.slug("  Hello 翎 World -- Again  "))
+  io.println(str.num(textkit.word_count("ab ab ab", "ab")))
+  var fs = textkit.csv.fields("a,bb,,d", 44)
+  var i = 0
+  while i < list.len(fs) {
+    var s = textkit.csv.str_at(fs, i)
+    io.print("[") io.print(i) io.print("]=<") io.print(s) io.println(">")
+    i += 1
+  }
+  return 0
+}

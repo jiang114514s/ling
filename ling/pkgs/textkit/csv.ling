@@ -1,0 +1,20 @@
+# textkit 的第二个模块：`import "textkit.csv"`
+import "str"
+import "list"
+
+# 返回一个装着 str 值（头指针）的列表：list 存 64 位字，正好放得下
+fn fields(line: str, sep: int) -> *list.List {
+    var out = list.new(4)
+    var start = 0
+    var i = 0
+    while i <= line.len {
+        if i == line.len or cast(int, line.data[i]) == sep {
+            list.push(out, cast(int, str.slice(line, start, i)))
+            start = i + 1
+        }
+        i += 1
+    }
+    return out
+}
+
+fn str_at(l: *list.List, i: int) -> str { return cast(str, list.get(l, i)) }

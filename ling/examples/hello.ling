@@ -1,0 +1,12 @@
+# 翎 的第一个程序：同一个源文件，编译到两个系统上都输出同样一行字
+import "io"
+import "sys"
+
+fn main() -> int {
+    io.println("你好，翎！")
+    io.print("这段文字跑在 ")
+    io.print(io.os())
+    io.print(" 上，进程号 ")
+    io.println(sys.getpid())
+    return 0
+}

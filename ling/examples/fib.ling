@@ -1,0 +1,32 @@
+# 递归 vs 记忆化：同一份源码，六个目标都能编；这里顺便看栈与堆的差别
+import "io"
+
+var memo: [64]int
+
+fn fib_raw(n: int) -> int {
+    if n < 2 { return n }
+    return fib_raw(n - 1) + fib_raw(n - 2)
+}
+
+fn fib_memo(n: int) -> int {
+    if n < 2 { return n }
+    if memo[n] >= 0 { return memo[n] }
+    var v = fib_memo(n - 1) + fib_memo(n - 2)
+    memo[n] = v
+    return v
+}
+
+fn main() -> int {
+    for i in 0..64 { memo[i] = -1 }
+    io.println("n    裸递归    记忆化")
+    for k in 0..31 by 5 {
+        io.print(k)
+        io.print("    ")
+        io.print(fib_raw(k))
+        io.print("    ")
+        io.println(fib_memo(k))
+    }
+    for i in 0..64 { memo[i] = -1 }
+    io.println("fib(60) = " + str.num(fib_memo(60)))
+    return 0
+}

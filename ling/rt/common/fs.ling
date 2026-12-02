@@ -1,0 +1,80 @@
+# 翎 · 文件系统：能做的说能做，不能做的明确说 -1
+#
+# WrenOS 的 EL0 现在只有 SYS_READ（读 RAMFS），没有写与打开系统调用；
+# 那里 fs.write_* 一律返回 -1，而不是假装成功。
+import "time"
+import "bytes"
+import "str"
+let READ    = 0
+let WRITE   = 1
+let APPEND  = 2
+let RW      = 3
+
+# Linux/aarch64 的旗标是八进制常量：O_WRONLY=1 O_RDWR=2 O_CREAT=0o100(0x40)
+# O_TRUNC=0o1000(0x200) O_APPEND=0o2000(0x400)。
+# 0x8 是 O_NOCTTY —— 一开始把「追加」写成它，结果每次从文件头覆盖写，
+# surface 测试里那句 size=5 内容=!ello 就是它露出来的。
+fn mode_of(flags: int) -> int {
+    if flags == WRITE  { return 0x1 | 0x40 | 0x200 }
+    if flags == APPEND { return 0x1 | 0x40 | 0x400 }
+    if flags == RW     { return 0x2 | 0x40 }
+    return 0                                                  # O_RDONLY
+}
+
+fn open(path: str, flags: int) -> int { return sys.open(path, mode_of(flags)) }
+fn close(fd: int) -> int { return sys.close(fd) }
+
+# 一次读满 buf；返回读到的字节数或 -1（不自动扩容，保持可预期）
+fn read(path: str, buf: *byte, cap: int) -> int { return sys.read_file(path, buf, cap) }
+
+fn write_bytes(path: str, p: *byte, n: int) -> int {
+    var fd = open(path, WRITE)
+    if fd < 0 { return -1 }
+    var w = sys.write(fd, p, n)
+    sys.close(fd)
+    return w
+}
+
+fn write_str(path: str, s: str) -> int { return write_bytes(path, s.data, s.len) }
+fn append_str(path: str, s: str) -> int {
+    var fd = open(path, APPEND)
+    if fd < 0 { return -1 }
+    var w = sys.write(fd, s.data, s.len)
+    sys.close(fd)
+    return w
+}
+
+fn write_line(path: str, s: str) -> int { return append_str(path, s + "\n") }
+
+fn exists(path: str) -> bool {
+    var fd = open(path, READ)
+    if fd < 0 { return false }
+    sys.close(fd)
+    return true
+}
+
+# 读成 str：先按 chunk 读进 buf，调用方给容量；够用就好，不做二次扩容魔法
+fn read_str(path: str, buf: *byte, cap: int) -> str {
+    var n = read(path, buf, cap)
+    if n < 0 { return "" }
+    return str.from_bytes(buf, n)
+}
+
+# 「持久」的样例：一行一条的追加日志，带序号与时间戳（有时间钟的系统）
+type Log = struct { path: str, n: int, ok: bool }
+
+fn log_open(path: str) -> *Log {
+    var l: *Log = mem.alloc(24)
+    assert(l != null)
+    l.path = path
+    l.n = 0
+    l.ok = exists(path)
+    return l
+}
+
+fn log_line(l: *Log, msg: str) -> int {
+    l.n += 1
+    var stamp = sys.uptime_ms()
+    var line = time.hms(stamp < 0 ? 0 : stamp) + " #" + str.num(l.n) + " " + msg
+    return write_line(l.path, line)
+}

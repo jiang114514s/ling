@@ -1,0 +1,7 @@
+> io
+> input_event
+
+= main() int
+  ! io.println("输入两行；quit 退出")
+  ! input_event.pump(1, 10000)
+  ^ 0
