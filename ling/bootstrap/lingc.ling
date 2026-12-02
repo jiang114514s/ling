@@ -83,6 +83,13 @@
 @ g_gstr_pos *list.List         # 全局初值是字符串：这条全局在数据段里的地址
 @ g_gstr_off *list.List         # 该字符串在 rodata 尾部里的偏移（地址到 link 才定）
 @ g_fnret *list.List            # 函数返回：类型码
+@ g_classic int = 0             # 这份源码是经典形式（import + 花括号）
+@ g_mod int = 0                 # --mod：只编译一个模块（没有 main 也出产物）
+@ g_unsup int = 0               # 还没接的库函数/内建被调用了几次（--mod 下只计数）
+@ g_esd int = 0                 # 当前表达式值的结构体名哈希（字段访问要用）
+@ g_cline int = 0               # 最近一次读到的源码行（报错定位用）
+@ g_scan *Lx = null             # 前瞻/预扫描用的临时词法器（避免每条语句都新分配）
+@ g_imp_name *list.List         # 经典形式的 import 模块名（链接用）
 
 # ══ AArch64 指令编码 ══════════════════════════════════════════════════
 
@@ -272,7 +279,7 @@
   ^ 0xF9000000 | (((off / 8) & 4095) << 10) | (1 << 5) | 0
 
 = enc_add_x1_imm(off int) int
-  ^ 0x91000001 | ((off & 4095) << 10)
+  ^ 0x91000021 | ((off & 4095) << 10)
 
 # ── 位运算与下标 ──────────────────────────────────────────────────────
 # 位运算的编码同样由 objdump 实测反推（AND/ORR/EOR 的位段一致：
@@ -329,6 +336,27 @@
 # mov x0, x1（ORR x0, xzr, x1）
 = enc_mov_x0_x1() int
   ^ 0xAA0103E0
+
+= enc_ldr_x0_8() int
+  ^ 0xF9400400
+
+= enc_add_x0_16() int
+  ^ 0x91004000
+
+# add x1, x29, #(16+16×槽号)：局部变量的**地址**（赋值要先拿地址）
+# 注意 Rn（bit5-9）必须写：漏了就是 Rn=0 → `add x1, x0, #imm`，
+# 地址算到 x0 上，写回去的是别的地方，退出码看不出错（实测 c=32 写成 5）。
+= enc_add_x1_fp(slot int) int
+  ^ 0x910003A1 | ((((slot * 16) + 16) & 4095) << 10)
+
+# sdiv x0, x1, x0：复合赋值要用「旧值 ÷ 右值」
+= enc_sdiv_x0_x1_x0() int
+  ^ 0x9AC00C20
+
+# ldr x0, [x0, #off]：字段读（基址在 x0，与字段赋值用的 x1 版分开）
+= enc_ldr_x0_field(off int) int
+  ^ 0xF9400000 | (((off / 8) & 4095) << 10)
+  ^ 0x9AC00C20
 
 # ── 局部变量的访存 ────────────────────────────────────────────────────
 # 基址是 **x29**（帧指针），不是 sp。
@@ -445,8 +473,13 @@
     @ p int = list.get(g_call_pos, j)
     @ fi int = list.get(g_call_fn, j)
     ? fi < 0
-      ! fail("调用了还没链接的库函数（模块链接还没做）")
-      ^ 1
+      ? g_mod == 1
+        ! wr32(p, 0xD503201F)
+        $ j = j + 1
+        ~ (继续)
+      \
+        ! fail("调用了还没链接的库函数（模块链接还没做）")
+        ^ 1
     @ target int = list.get(g_fnaddr, fi)
     ? target < 0
       ! fail("内部错误：调用了一个没有生成的函数")
@@ -663,7 +696,7 @@
     @ fh int = str.hash(l.name)
     ! lx_next(l)
     ! parse_type_ref(l)
-    @ fc int = type_code_of(g_tyname, g_tystar)
+    @ fc int = cs_code()
     ! st_add(sth, fh, off, fc)
     $ off = off + 8
   ^ 0
@@ -799,6 +832,24 @@
   $ l.tstart = 0
   $ l.pend = 0
   ^ l
+
+# 复用同一个词法器：换源码、清状态（前瞻与预扫描都不用每次 mem.alloc）
+= lx_reset(l *Lx, src str)
+  $ l.src = src
+  $ l.pos = 0
+  $ l.kind = 0
+  $ l.num = 0
+  $ l.sym = 0
+  $ l.name = ""
+  $ l.line = 1
+  $ l.col = 0
+  $ l.tokcol = 0
+  $ l.tokbol = 1
+  $ l.adj = 0
+  $ l.bol = 1
+  $ l.tstart = 0
+  $ l.pend = 0
+  ^ 0
 
 = lx_peek(l *Lx) int
   ? l.pos >= l.src.len
@@ -1249,7 +1300,7 @@
     ? name == "cast" and at_sym(l, 40)
       ! lx_next(l)
       ! parse_type_ref(l)
-      @ cc int = type_code_of(g_tyname, g_tystar)
+      @ cc int = cs_code()
       ? !at_sym(l, 44)
         ! fail("cast 要写成 cast(类型, 表达式)")
         ^ 1
@@ -1893,7 +1944,7 @@
       ! parse_type_ref(l)
       ! list.push(pnames, str.hash(pname))
       ! list.push(ptypes, str.hash(g_tyname))    # 参数也要记类型，函数体里才有字段表可查
-      ! list.push(pcodes, type_code_of(g_tyname, g_tystar))
+      ! list.push(pcodes, cs_code())
       $ nargs = nargs + 1
       ? at_sym(l, 44)
         ! lx_next(l)
@@ -1902,7 +1953,7 @@
       ^ 1
     ! lx_next(l)
   ! parse_type_ref(l)
-  @ rcode int = type_code_of(g_tyname, g_tystar)
+  @ rcode int = cs_code()
 
   # 先登记入口（前向调用也能回填），再生成。
   # 预扫描已经登记过同名函数 → 就地填地址，别重复登记（否则 fn_index 查到的是
@@ -2126,7 +2177,449 @@
   ! io.println(bytes.len(g_code))
   ^ 0
 
-# ══ 预扫描：先登记所有顶层函数 ════════════════════════════════════════
+# ══ 经典形式（`import "x"` + 花括号）═════════════════════════════════
+#
+# rt 库 33 个文件全是这种写法（见 bootstrap/RT-NEEDS.md §1.0），一行引线形式
+# 都没有；而本编译器原本只认引线形式。自举要能编 rt，就必须有这套前端。
+# 词法器、指令编码、槽位/标号/结构体表、临时栈全部共用，区别只在
+# 「语句与表达式怎么读」。
+#
+# 类型这里只记「有多宽」：*T/**T/[N]T/[]T/mod.T 一律按 8 字节指针处理，
+# byte 是 1 字节，str 是指针（len 在 0、正文在 +8，与宿主实测一致）。
+
+# 切片/数组要单独记：`[]int` 的 .len/.cap/.data 与 str 不同（数据在 +16）。
+@ g_tyslice int = 0             # 0 不是，1 = []T（切片），2 = [N]T（定长数组）
+
+# cs_type 读完类型后取「类型码」：切片 4、定长数组 5，其余照 type_code_of。
+= cs_code() int
+  ? g_tyslice == 1
+    ^ 4
+  ? g_tyslice == 2
+    ^ 5
+  ^ type_code_of(g_tyname, g_tystar)
+
+= cs_kw(l *Lx, w str) bool
+  ^ l.kind == 2 and l.name == w
+
+# 从当前位置往前看一小段，判断这条语句是不是赋值（不消耗 l）。
+# 只认 `名字(.字段|[下标])*  = | += | -=`；其余按表达式语句处理。
+# 为什么需要前瞻：赋值号在表达式里不存在（`=` 只出现在语句层），
+# 而表达式解析器看到 `=` 会停在那里 —— 不前瞻就没法区分
+# `f(a)`（语句）与 `x = f(a)`（赋值）之外还有 `x.f = 1` 这种。
+= cs_peek_assign(l *Lx) int
+  @ sc *Lx = g_scan
+  $ sc.src = l.src
+  $ sc.pos = l.tstart
+  $ sc.pend = l.tstart
+  $ sc.kind = 0
+  $ sc.num = 0
+  $ sc.sym = 0
+  $ sc.name = ""
+  $ sc.line = l.line
+  $ sc.col = 0
+  $ sc.tokcol = 0
+  $ sc.tokbol = 0
+  $ sc.adj = 0
+  $ sc.bol = 0
+  $ sc.tstart = 0
+  ! lx_next(sc)
+  ? !(sc.kind == 2)
+    ^ 0
+  ! lx_next(sc)
+  @ go int = 1
+  ~ go == 1 and sc.kind != 0
+    ? at_sym(sc, 46)
+      ! lx_next(sc)
+      ? sc.kind == 2
+        ! lx_next(sc)
+      \
+        $ go = 0
+    \ at_sym(sc, 91)
+      @ d int = 0
+      @ back int = 0
+      ~ sc.kind != 0 and back == 0
+        ? at_sym(sc, 91)
+          $ d = d + 1
+        ? at_sym(sc, 93)
+          $ d = d - 1
+          ? d == 0
+            $ back = 1
+        ! lx_next(sc)
+    \
+      $ go = 0
+  ? at_sym(sc, 61)
+    ^ 1
+  ? at_sym(sc, 43) and lx_at(sc, 0) == 61
+    ^ 2
+  ? at_sym(sc, 45) and lx_at(sc, 0) == 61
+    ^ 3
+  ? at_sym(sc, 42) and lx_at(sc, 0) == 61
+    ^ 4
+  ? at_sym(sc, 47) and lx_at(sc, 0) == 61
+    ^ 5
+  ^ 0
+
+# 读一个类型。数组（[N]T / []T）按指针看待 —— 本编译器的值模型就是 64 位字。
+= cs_type(l *Lx)
+  $ g_tystar = 0
+  $ g_tyslice = 0
+  $ g_tyname = ""
+  ~ at_sym(l, 42) and l.kind != 0
+    $ g_tystar = 1
+    ! lx_next(l)
+  ? at_sym(l, 91) and l.kind != 0
+    ! lx_next(l)
+    @ sl int = 1
+    ? l.kind == 1
+      $ sl = 2
+      ! lx_next(l)
+    ? at_sym(l, 93)
+      ! lx_next(l)
+    ! cs_type(l)
+    $ g_tystar = 1
+    $ g_tyslice = sl
+    ^ 0
+  ? l.kind == 2
+    $ g_tyname = l.name
+    ! lx_next(l)
+    ? at_sym(l, 46) and l.kind != 0
+      ! lx_next(l)
+      ? l.kind == 2
+        $ g_tyname = str.cat3(g_tyname, ".", l.name)
+        ! lx_next(l)
+  ^ 0
+
+# ── 作用域：块退出时把块内声明过的名字摘掉 ────────────────────────────
+# 槽位只增不减（帧大小按峰值算，多几格无所谓），名字表必须回退 ——
+# 否则内层 `var i` 出去以后，外层再读 `i` 会查到内层那个槽。
+= cs_scope_mark() int
+  ^ list.len(g_vhash)
+
+= cs_scope_release(mark int)
+  @ n int = list.len(g_vhash)
+  ~ n > mark
+    ! list.pop(g_vhash)
+    ! list.pop(g_vslot)
+    ! list.pop(g_vtype)
+    ! list.pop(g_vcode)
+    $ n = n - 1
+  ^ 0
+
+# ── 语句 ──────────────────────────────────────────────────────────────
+
+= cs_stmts(l *Lx)
+  ~ l.kind != 0 and !at_sym(l, 125) and g_err == 0
+    ? at_sym(l, 59)
+      ! lx_next(l)
+    \
+      ! cs_stmt(l)
+  ^ 0
+
+= cs_block(l *Lx) int
+  ? !at_sym(l, 123)
+    ! fail(str.cat3(str.cat3("第 ", str.num(l.line), " 行：这里要 '{'，看到 '"), l.name, "'"))
+    ^ 1
+  ! lx_next(l)
+  @ mark int = cs_scope_mark()
+  ! cs_stmts(l)
+  ! cs_scope_release(mark)
+  ? !at_sym(l, 125)
+    ! fail(str.cat3("第 ", str.num(l.line), " 行：代码块少了收尾的 '}'"))
+    ^ 1
+  ! lx_next(l)
+  ^ 0
+
+= cs_stmt(l *Lx) int
+  ? cs_kw(l, "if")
+    ^ cs_if(l)
+  ? cs_kw(l, "while")
+    ^ cs_while(l)
+  ? cs_kw(l, "for")
+    ^ cs_for(l)
+  ? cs_kw(l, "return")
+    ^ cs_return(l)
+  ? cs_kw(l, "break")
+    ! lx_next(l)
+    ? loop_depth() == 0
+      ! fail("break 不在循环里")
+      ^ 1
+    ! jmp(loop_out())
+    ^ 0
+  ? cs_kw(l, "continue")
+    ! lx_next(l)
+    ? loop_depth() == 0
+      ! fail("continue 不在循环里")
+      ^ 1
+    ! jmp(loop_top())
+    ^ 0
+  ? cs_kw(l, "var") or cs_kw(l, "let")
+    ^ cs_decl(l)
+  ^ cs_expr_stmt(l)
+
+= cs_if(l *Lx) int
+  ! lx_next(l)                       # 吃掉 if
+  @ lab_end int = new_label()
+  ~ true
+    ! cs_expr(l)
+    @ lab_next int = new_label()
+    ! emit(enc_cmp_x0_zero())
+    ! jmp_cond(lab_next, 0)
+    ! cs_block(l)
+    ! jmp(lab_end)
+    ! place(lab_next)
+    ? cs_kw(l, "elif")
+      ! lx_next(l)
+      ~ (继续)
+    ? cs_kw(l, "else")
+      ! lx_next(l)
+      ! cs_block(l)
+    ~ (跳出)
+  ! place(lab_end)
+  ^ 0
+
+= cs_while(l *Lx) int
+  ! lx_next(l)
+  @ lab_top int = new_label()
+  @ lab_out int = new_label()
+  ! place(lab_top)
+  ! cs_expr(l)
+  ! emit(enc_cmp_x0_zero())
+  ! jmp_cond(lab_out, 0)
+  ! push_loop(lab_top, lab_out)
+  ! cs_block(l)
+  ! pop_loop()
+  ! jmp(lab_top)
+  ! place(lab_out)
+  ^ 0
+
+= cs_for(l *Lx) int
+  ! lx_next(l)
+  ? !(l.kind == 2)
+    ! fail("for 后面要跟循环变量名")
+    ^ 1
+  @ name str = l.name
+  ! lx_next(l)
+  ? !cs_kw(l, "in")
+    ! fail("for 要写成 'for 变量 in 起点..终点'")
+    ^ 1
+  ! lx_next(l)
+  @ slot int = new_slot_htc(str.hash(name), str.hash("int"), 1)
+  ! cs_add2(l)
+  ! store_slot(slot)
+  ? !(at_sym(l, 46) and l.kind != 0 and lx_at(l, 0) == 46)
+    ! fail("for 的区间要写成 起点..终点")
+    ^ 1
+  ! lx_next(l)
+  ! lx_next(l)
+  @ lab_top int = new_label()
+  @ lab_out int = new_label()
+  ! place(lab_top)
+  ! load_slot(slot)
+  ! tmp_push()
+  ! cs_add2(l)
+  ! binary_ready()
+  ! emit(enc_cmp_left())
+  ! emit(enc_cset(11))
+  ! emit(enc_cmp_x0_zero())
+  ! jmp_cond(lab_out, 0)
+  ! push_loop(lab_top, lab_out)
+  ! cs_block(l)
+  ! pop_loop()
+  ! load_slot(slot)
+  ! enc_imm64(1, 1)
+  ! emit(enc_add_x0_x1_x0())
+  ! store_slot(slot)
+  ! jmp(lab_top)
+  ! place(lab_out)
+  ^ 0
+
+= cs_return(l *Lx) int
+  ! lx_next(l)
+  ? l.kind != 0 and !at_sym(l, 125) and !at_sym(l, 59)
+    ! cs_expr(l)
+  ! jmp(g_ret_lab)
+  ^ 0
+
+# 没有类型标注的 `var x = 表达式`：把右值的类型码与结构体名回填到槽位，
+# 否则后面 `x.字段` 不知道查哪个结构体（rt 里到处是 `var cur = flist`）。
+= infer_slot(vidx int)
+  # 下标必须是表里的合法位置：块退出会把表截短，槽号与表下标会错位，
+  # 越界写会直接把编译器的堆踩坏（实测 panic 在 list.set 的断言上）。
+  ? vidx < 0 or vidx >= list.len(g_vcode)
+    ^ 0
+  ? g_etype != 0
+    ! list.set(g_vcode, vidx, g_etype)
+  ? g_esd != 0
+    ? vidx < list.len(g_vtype)
+      ! list.set(g_vtype, vidx, g_esd)
+  ^ 0
+
+= cs_decl(l *Lx) int
+  ! lx_next(l)                       # 吃掉 var / let
+  ? !(l.kind == 2)
+    ! fail("var/let 后面要跟变量名")
+    ^ 1
+  @ name str = l.name
+  ! lx_next(l)
+  @ code int = 0
+  @ tname str = ""
+  ? at_sym(l, 58)                    # ':'
+    ! lx_next(l)
+    ! cs_type(l)
+    $ tname = g_tyname
+    $ code = type_code_of(tname, g_tystar)
+  @ slot int = new_slot_htc(str.hash(name), str.hash(tname), code)
+  ? at_sym(l, 61) and lx_at(l, 0) != 61
+    ! lx_next(l)
+    ! cs_expr(l)
+    ! store_slot(slot)
+    ! infer_slot(slot)
+    ! infer_slot(slot)
+  ^ 0
+
+# ── 表达式语句：赋值（lvalue 形）或单纯求值 ──────────────────────────
+#
+# 经典形式里赋值**不是表达式**（`=` 只出现在语句层），所以先向前看一小段：
+# 是赋值就按 lvalue 走 —— 先把**目标地址**算进 x1，再算右值，最后落盘。
+# `x = 1`、`x.f = 1`、`x[i] = 1`、`x += 1` 走同一条路：
+#   算地址 → （复合赋值先读旧值）→ 算右值 → 写回。
+= cs_expr_stmt(l *Lx) int
+  @ op int = cs_peek_assign(l)
+  ? op == 0
+    ! cs_expr(l)
+    ^ 0
+  ? !(l.kind == 2)
+    ! fail("赋值左边要跟变量名")
+    ^ 1
+  @ name str = l.name
+  @ slot int = var_slot(name)
+  @ gaddr int = 0 - 1
+  ? slot < 0
+    $ gaddr = glob_addr(name)
+    ? gaddr < 0
+      ! fail(str.cat3(str.cat3("第 ", str.num(l.line), " 行：'"), name, "' 没有声明过，不能赋值"))
+      ^ 1
+  ! lx_next(l)
+  @ off int = 0 - 1
+  @ fcode int = 0
+  @ isdata int = 0
+  @ has_field int = 0
+  ~ true
+    ? at_sym(l, 46) and l.kind != 0
+      ! lx_next(l)
+      ? !(l.kind == 2)
+        ! fail("'.' 后面要跟字段名")
+        ^ 1
+      @ fname2 str = l.name
+      @ bcode2 int = var_code(name)
+      ? bcode2 == 0
+        $ bcode2 = glob_code(name)
+      ? bcode2 == 3
+        ? fname2 == "data"
+          $ isdata = 1
+          $ fcode = 9
+          $ has_field = 1
+        \
+          ! fail(str.cat3("第 ", str.num(l.line), " 行：str 的 .len 是只读的"))
+          ^ 1
+      \
+        @ bt int = var_type(name)
+        ? bt == 0
+          $ bt = glob_type(name)
+        ? bt == 0
+          ! fail(str.cat3("第 ", str.num(l.line), " 行：这个变量声明时没写类型，不知道字段属于哪个结构体"))
+          ^ 1
+        $ off = st_lookup(bt, str.hash(fname2))
+        ? off < 0
+          ! fail(str.cat3("这个结构体里没有字段 '", fname2, "'"))
+          ^ 1
+        $ fcode = st_code(bt, str.hash(fname2))
+        $ has_field = 1
+      ! lx_next(l)
+    \
+      ~ (跳出)
+
+  # 目标地址进 x1。三种形状：
+  #   变量本身   → &槽位 / &全局
+  #   结构体字段 → 变量里的指针 + 字段偏移
+  #   str 的 .data → 变量值 + 8（这是**指针值**，不是存储地址）
+  ! cs_lvalue_addr(name, slot, gaddr)
+  ? has_field == 1 and isdata == 0
+    ! emit(enc_ldr_x1())             # x1 = 变量里存的指针
+    ! emit(enc_add_x1_imm(off))      # x1 = 指针 + 字段偏移（= 字段的存储地址）
+  ? has_field == 1 and isdata == 1
+    ! emit(enc_ldr_x1())             # x1 = str 指针
+    ! emit(enc_add_x1_8())           # x1 = 正文指针（s.data）
+
+  @ esz int = 8
+  ? fcode == 9
+    $ esz = 1
+  # 下标：地址 = 基址指针 + 下标*元素大小
+  ? at_sym(l, 91) and l.kind != 0
+    ? isdata == 0
+      ! emit(enc_ldr_x1())           # 字段是指针：取出指针值
+    ! emit(enc_mov_x0_x1())          # x0 = 基址值
+    ! tmp_push()
+    ! lx_next(l)                     # 吃掉 '['
+    ! cs_expr(l)                     # x0 = 下标
+    ? !at_sym(l, 93)
+      ! fail("下标少了收尾的 ']'")
+      ^ 1
+    ! lx_next(l)
+    ! tmp_pop(1)                     # x1 = 基址值
+    ? esz == 1
+      ! emit(enc_add_x1_x1_x0())
+    \
+      ! emit(enc_lsl3_x0())
+      ! emit(enc_add_x1_x1_x0())
+
+  # 到这里 x1 = 要写的地址。
+  ? op == 1
+    ! emit(enc_mov_x0_x1())
+    ! tmp_push()                     # 地址存着，算右值时寄存器会被占用
+    ! at_sym(l, 61)
+    ! lx_next(l)
+    ! cs_expr(l)
+    ! tmp_pop(1)
+    ? esz == 1
+      ! emit(enc_strb_x1())
+    \
+      ! emit(enc_str_x1())
+    ^ 0
+
+  # 复合赋值：先读旧值（x1 还指着地址），再算右值，最后按 op 合并写回。
+  ! emit(enc_mov_x0_x1())
+  ! tmp_push()
+  ! emit(enc_ldr_x1())               # x0 = *(x1) 旧值
+  ! emit(enc_mov_x0_x1())
+  ! tmp_push()
+  ! lx_next(l)                       # 吃掉 '+' '-' '*' '/'
+  ! lx_next(l)                       # 吃掉 '='
+  ! cs_expr(l)
+  ! binary_ready()                   # x0 = 旧值，x1 = 右值
+  ? op == 2
+    ! emit(enc_add_x0_x1_x0())
+  ? op == 3
+    ! emit(enc_sub_left())
+  ? op == 4
+    ! emit(enc_mul_x0_x1_x0())
+  ? op == 5
+    ! emit(enc_sdiv_x0_x1_x0())
+  ! tmp_pop(1)                       # x1 = 地址
+  ? esz == 1
+    ! emit(enc_strb_x1())
+  \
+    ! emit(enc_str_x1())
+  ^ 0
+
+# &变量（局部：x29+(16+16n)；全局：绝对地址）
+= cs_lvalue_addr(name str, slot int, gaddr int)
+  ? slot >= 0
+    ! emit(enc_add_x1_fp(slot))
+  \
+    ! enc_imm64(1, gaddr)
+  ^ 0
+
 #
 # 没有这一步，**前向调用**根本编不过：parse_atom 里调 gen_call，而 gen_call
 # 的函数体在文件后面几百行才出现，fn_index 查到 -1，回填时
@@ -2161,6 +2654,798 @@
         ? fn_index(fname) < 0
           ! list.push(g_fnhash, str.hash(fname))
           ! list.push(g_fnnargs, n)
+          ! list.push(g_fnret, 0)
+          ! list.push(g_fnaddr, 0 - 1)
+    ! lx_next(l)
+  ^ 0
+
+# ── 经典形式的表达式 ──────────────────────────────────────────────────
+#
+# 与引线形式同一套优先级，只是不判「行首」：花括号里换行不结束语句。
+# 三层特殊：三元 `? :`、逻辑 `|| &&`（两个相邻符号）、`!` 一元取反。
+
+= cs_expr(l *Lx)
+  ! cs_ternary(l)
+  ^ 0
+
+= cs_ternary(l *Lx)
+  ! cs_or(l)
+  ? at_sym(l, 63) and l.kind != 0
+    @ lab_f int = new_label()
+    @ lab_e int = new_label()
+    ! emit(enc_cmp_x0_zero())
+    ! jmp_cond(lab_f, 0)
+    ! lx_next(l)
+    ! cs_expr(l)
+    ! jmp(lab_e)
+    ! place(lab_f)
+    ? at_sym(l, 58)
+      ! lx_next(l)
+    ! cs_expr(l)
+    ! place(lab_e)
+  ^ 0
+
+# 逻辑 `or` / `and` 有两种写法：`||` `&&`（两个相邻符号）与关键字 or/and。
+# 判断与消费分开写：条件里不能把 `?` 留在下一行 —— 引线形式里 `?` 是语句标记，
+# 但表达式解析器会把它当三元运算符吃掉（实测报「期望 )，实际是 ?」）。
+= cs_more_or(l *Lx) bool
+  ? at_sym(l, 124) and l.kind != 0 and lx_at(l, 0) == 124
+    ^ true
+  ? cs_kw(l, "or")
+    ^ true
+  ^ false
+
+= cs_take_or(l *Lx)
+  ? cs_kw(l, "or")
+    ! lx_next(l)
+    ^ 0
+  ! lx_next(l)
+  ! lx_next(l)
+  ^ 0
+
+= cs_more_and(l *Lx) bool
+  ? at_sym(l, 38) and l.kind != 0 and lx_at(l, 0) == 38
+    ^ true
+  ? cs_kw(l, "and")
+    ^ true
+  ^ false
+
+= cs_take_and(l *Lx)
+  ? cs_kw(l, "and")
+    ! lx_next(l)
+    ^ 0
+  ! lx_next(l)
+  ! lx_next(l)
+  ^ 0
+
+= cs_or(l *Lx)
+  ! cs_and(l)
+  ~ cs_more_or(l)
+    ! cs_take_or(l)
+    @ ls int = new_label()
+    @ le int = new_label()
+    ! emit(enc_cmp_x0_zero())
+    ! jmp_cond(ls, 1)
+    ! cs_and(l)
+    ! jmp(le)
+    ! place(ls)
+    ! emit(enc_movz(0, 1))
+    ! place(le)
+    $ g_etype = 1
+  ^ 0
+
+= cs_and(l *Lx)
+  ! cs_bitor(l)
+  ~ cs_more_and(l)
+    ! cs_take_and(l)
+    @ ls2 int = new_label()
+    @ le2 int = new_label()
+    ! emit(enc_cmp_x0_zero())
+    ! jmp_cond(ls2, 0)
+    ! cs_bitor(l)
+    ! jmp(le2)
+    ! place(ls2)
+    ! emit(enc_movz(0, 0))
+    ! place(le2)
+    $ g_etype = 1
+  ^ 0
+= cs_bitor(l *Lx)
+  ! cs_bitxor(l)
+  ~ at_sym(l, 124) and l.kind != 0 and lx_at(l, 0) != 124
+    ! lx_next(l)
+    ! tmp_push()
+    ! cs_bitxor(l)
+    ! binary_ready()
+    ! emit(enc_orr())
+    $ g_etype = 1
+  ^ 0
+
+= cs_bitxor(l *Lx)
+  ! cs_bitand(l)
+  ~ at_sym(l, 94) and l.kind != 0
+    ! lx_next(l)
+    ! tmp_push()
+    ! cs_bitand(l)
+    ! binary_ready()
+    ! emit(enc_eor())
+    $ g_etype = 1
+  ^ 0
+
+= cs_bitand(l *Lx)
+  ! cs_cmp(l)
+  ~ at_sym(l, 38) and l.kind != 0 and lx_at(l, 0) != 38
+    ! lx_next(l)
+    ! tmp_push()
+    ! cs_cmp(l)
+    ! binary_ready()
+    ! emit(enc_and())
+    $ g_etype = 1
+  ^ 0
+
+# 比较：== != < <= > >= → 0/1。op 的取值与 enc_cset 的约定一致。
+= cs_cmp(l *Lx)
+  ! cs_shift2(l)
+  @ kind int = 0
+  @ has_eq int = 0
+  @ op int = 0
+  ? at_sym(l, 61) and l.kind != 0 and lx_at(l, 0) == 61
+    $ kind = 1
+  ? at_sym(l, 33) and l.kind != 0 and lx_at(l, 0) == 61
+    $ kind = 2
+  ? at_sym(l, 60) and l.kind != 0
+    $ kind = 3
+  ? at_sym(l, 62) and l.kind != 0
+    $ kind = 4
+  ? kind == 0
+    ^ 0
+  ? kind == 1 or kind == 2
+    ! lx_next(l)
+    ! lx_next(l)
+    $ has_eq = 1
+  \
+    ! lx_next(l)
+    ? at_sym(l, 61) and l.kind != 0
+      $ has_eq = 1
+      ! lx_next(l)
+  ? kind == 1
+    $ op = 0
+  ? kind == 2
+    $ op = 1
+  ? kind == 3 and has_eq == 1
+    $ op = 13
+  ? kind == 3
+    $ op = 11
+  ? kind == 4 and has_eq == 1
+    $ op = 10
+  ? kind == 4
+    $ op = 12
+  ! tmp_push()
+  ! cs_shift2(l)
+  ! binary_ready()
+  ! emit(enc_cmp_left())
+  ! emit(enc_cset(op))
+  $ g_etype = 1
+  ^ 0
+
+= cs_shift2(l *Lx)
+  ! cs_add2(l)
+  ~ true
+    @ op int = 0
+    ? at_sym(l, 60) and l.kind != 0 and lx_at(l, 0) == 60
+      $ op = 1
+    ? at_sym(l, 62) and l.kind != 0 and lx_at(l, 0) == 62
+      $ op = 2
+    ? op == 0
+      ~ (跳出)
+    ! lx_next(l)
+    ! lx_next(l)
+    ! tmp_push()
+    ! cs_add2(l)
+    ! binary_ready()
+    ? op == 1
+      ! emit(enc_lslv())
+    \
+      ! emit(enc_asrv())
+    $ g_etype = 1
+  ^ 0
+
+= cs_add2(l *Lx)
+  ! cs_mul2(l)
+  ~ true
+    @ sym2 int = l.sym
+    ? l.kind == 3 and (sym2 == 43 or sym2 == 45)
+      ! lx_next(l)
+      ! tmp_push()
+      ! cs_mul2(l)
+      ! binary_ready()
+      ? sym2 == 43
+        # 字符串拼接在 rt 里出现 199 次；这里先当整数加（等模块链接把
+        # str.concat 接进来再按类型分派）
+        ! emit(enc_add_x0_x1_x0())
+      \
+        ! emit(enc_sub_left())
+      $ g_etype = 1
+    \
+      ~ (跳出)
+  ^ 0
+
+= cs_mul2(l *Lx)
+  ! cs_unary(l)
+  ~ true
+    @ sym3 int = l.sym
+    ? l.kind == 3 and (sym3 == 42 or sym3 == 47 or sym3 == 37)
+      ! lx_next(l)
+      ! tmp_push()
+      ! cs_unary(l)
+      ! binary_ready()
+      ? sym3 == 42
+        ! emit(enc_mul_x0_x1_x0())
+      ? sym3 == 47
+        ! emit(enc_div_left())
+      ? sym3 == 37
+        ! emit(enc_sdiv_x2_x0_x1())
+        ! emit(enc_msub_mod())
+      $ g_etype = 1
+    \
+      ~ (跳出)
+  ^ 0
+
+= cs_unary(l *Lx)
+  ? at_sym(l, 45) and l.kind != 0
+    ! lx_next(l)
+    ! cs_unary(l)
+    ! emit(enc_neg_x0())
+    $ g_etype = 1
+    ^ 0
+  ? at_sym(l, 33) and l.kind != 0
+    ! lx_next(l)
+    ! cs_unary(l)
+    ! emit(enc_cmp_x0_zero())
+    ! emit(enc_cset(0))
+    $ g_etype = 1
+    ^ 0
+  ! cs_postfix(l)
+  ^ 0
+
+= cs_postfix(l *Lx)
+  ! cs_atom(l)
+  ~ true
+    ? at_sym(l, 46) and l.kind != 0
+      ! lx_next(l)
+      ? !(l.kind == 2)
+        ! fail("'.' 后面要跟字段名")
+        ^ 1
+      @ fname int = str.hash(l.name)
+      @ fraw str = l.name
+      ! lx_next(l)
+      ? at_sym(l, 40)
+        # 方法式调用（`值.函数(…)`）—— 宿主按 UFCS 处理，这里先不接
+        ! fail(str.cat3(str.cat3("第 ", str.num(l.line), " 行：方法式调用还没接：."), fraw, "(…)"))
+        ^ 1
+      ! cs_field_value(l, fraw, fname)
+    \ at_sym(l, 91) and l.kind != 0
+      ! cs_index_read(l)
+    \
+      ~ (跳出)
+  ^ 0
+
+# 下标读：基址值在 x0
+= cs_index_read(l *Lx)
+  @ esz int = 8
+  ? g_etype == 9
+    $ esz = 1
+  ! tmp_push()
+  ! lx_next(l)
+  ! cs_expr(l)
+  ? !at_sym(l, 93)
+    ! fail("下标少了收尾的 ']'")
+    ^ 1
+  ! lx_next(l)
+  ! tmp_pop(1)
+  ? esz == 1
+    ! emit(enc_add_x1_x1_x0())
+    ! emit(enc_ldrb_x1())
+    $ g_etype = 2
+  \
+    ! emit(enc_lsl3_x0())
+    ! emit(enc_add_x1_x1_x0())
+    ! emit(enc_ldr_x1())
+    $ g_etype = 8
+  ^ 0
+
+# 字段读：基址值在 x0。str 的 .len/.data 是内建伪字段。
+= cs_field_value(l *Lx, fraw str, fhash int)
+  # str：len 在 0、正文在 +8
+  ? g_etype == 3
+    ? fraw == "len"
+      ! emit(enc_ldr_x0_ptr())
+      $ g_etype = 1
+      ^ 0
+    ? fraw == "data"
+      ! emit(enc_add_x0_8())
+      $ g_etype = 9
+      ^ 0
+    ! fail("str 只有 .len 与 .data")
+    ^ 1
+  # 切片/数组：[0]=len [8]=cap [16..]=数据
+  ? g_etype == 4 or g_etype == 5
+    ? fraw == "len"
+      ! emit(enc_ldr_x0_ptr())
+      $ g_etype = 1
+      ^ 0
+    ? fraw == "cap"
+      ! emit(enc_ldr_x0_8())
+      $ g_etype = 1
+      ^ 0
+    ? fraw == "data"
+      ! emit(enc_add_x0_16())
+      $ g_etype = 8
+      ^ 0
+    ! fail("切片只有 .len/.cap/.data")
+    ^ 1
+  # 类型未知（例如右值是一次还没链接的库调用）：.len/.data 按 str 处理。
+  # 这是**保守近似**，等模块链接进来后按真实返回类型收紧。
+  ? g_etype == 0 and (fraw == "len" or fraw == "data")
+    ? fraw == "len"
+      ! emit(enc_ldr_x0_ptr())
+      $ g_etype = 1
+      ^ 0
+    ! emit(enc_add_x0_8())
+    $ g_etype = 9
+    ^ 0
+  @ off int = st_lookup(g_esd, fhash)
+  ? off < 0
+    ! fail(str.cat3(str.cat3(str.cat3("第 ", str.num(l.line), " 行：这个结构体里没有字段 '"), fraw, "'"), "", ""))
+    ^ 1
+  ! emit(enc_ldr_x0_field(off))
+  $ g_etype = st_code(g_esd, fhash)
+  $ g_esd = 0
+  ^ 0
+
+= cs_load_var(l *Lx, name str)
+  @ slot int = var_slot(name)
+  ? slot < 0
+    @ ga int = glob_addr(name)
+    ? ga < 0
+      ! fail(str.cat3(str.cat3("第 ", str.num(l.line), " 行：'"), name, "' 没有声明过"))
+      ^ 1
+    ! enc_imm64(1, ga)
+    ! emit(enc_ldr_x1())
+    $ g_etype = glob_code(name)
+    $ g_esd = glob_type(name)
+    ^ 0
+  ! load_slot(slot)
+  $ g_etype = var_code(name)
+  $ g_esd = var_type(name)
+  ^ 0
+
+# ── 经典形式的原子与调用 ──────────────────────────────────────────────
+
+= cs_atom(l *Lx) int
+  # 字符串字面量（带 len 头，与宿主布局一致）
+  ? at_sym(l, 34) and l.kind != 0
+    @ start int = l.pos
+    @ q int = start
+    ~ q < l.src.len and cast(int, l.src.data[q]) != 34
+      $ q = q + 1
+    ? q >= l.src.len
+      ! fail("字符串没有闭合")
+      ^ 1
+    @ s str = str.slice(l.src, start, q)
+    ! list.push(g_str_pos, pc())
+    ! list.push(g_str_off, bytes.len(g_data))
+    ! emit(enc_movz(0, 0))
+    ! emit(enc_movk(0, 0, 16))
+    ! emit(enc_movk(0, 0, 32))
+    ! emit(enc_movk(0, 0, 48))
+    ! put_le(g_data, s.len, 8)
+    ! bytes.put_str(g_data, s)
+    ! bytes.put(g_data, 0)
+    $ l.pos = q + 1
+    $ l.pend = q + 1
+    $ g_etype = 3
+    ! lx_next(l)
+    ^ 0
+  ? at_sym(l, 40) and l.kind != 0
+    ! lx_next(l)
+    ! cs_expr(l)
+    ? !at_sym(l, 41)
+      ! fail("括号没闭合")
+      ^ 1
+    ! lx_next(l)
+    ^ 0
+  ? l.kind == 1
+    ! enc_imm64(0, l.num)
+    $ g_etype = 1
+    ! lx_next(l)
+    ^ 0
+  ? l.kind == 2 and l.name == "null"
+    ! enc_imm64(0, 0)
+    $ g_etype = 0
+    ! lx_next(l)
+    ^ 0
+  ? l.kind == 2 and l.name == "true"
+    ! enc_imm64(0, 1)
+    $ g_etype = 1
+    ! lx_next(l)
+    ^ 0
+  ? l.kind == 2 and l.name == "false"
+    ! enc_imm64(0, 0)
+    $ g_etype = 1
+    ! lx_next(l)
+    ^ 0
+  ? l.kind == 2
+    @ name str = l.name
+    ! lx_next(l)
+    ? name == "cast" and at_sym(l, 40)
+      ! lx_next(l)
+      ! cs_type(l)
+      @ cc int = cs_code()
+      ? !at_sym(l, 44)
+        ! fail("cast 要写成 cast(类型, 表达式)")
+        ^ 1
+      ! lx_next(l)
+      ! cs_expr(l)
+      ? !at_sym(l, 41)
+        ! fail("cast 的括号没闭合")
+        ^ 1
+      ! lx_next(l)
+      $ g_etype = cc
+      ? cc == 8 or cc == 9
+        $ g_esd = str.hash(g_tyname)
+      ^ 0
+    ? name == "sizeof" and at_sym(l, 40)
+      ! lx_next(l)
+      ! cs_type(l)
+      @ sz int = 8
+      ? g_tystar == 1
+        $ sz = 8
+      \ g_tyname == "byte"
+        $ sz = 1
+      \ g_tyname == "int" or g_tyname == "bool" or g_tyname == "str"
+        $ sz = 8
+      \
+        $ sz = st_size(str.hash(g_tyname))
+        ? sz < 8
+          $ sz = 8
+      ? !at_sym(l, 41)
+        ! fail("sizeof 的括号没闭合")
+        ^ 1
+      ! lx_next(l)
+      ! enc_imm64(0, sz)
+      $ g_etype = 1
+      ^ 0
+    ? name == "assert" and at_sym(l, 40)
+      ! lx_next(l)
+      ! cs_expr(l)
+      ? !at_sym(l, 41)
+        ! fail("assert 的括号没闭合")
+        ^ 1
+      ! lx_next(l)
+      @ ok int = new_label()
+      ! emit(enc_cmp_x0_zero())
+      ! jmp_cond(ok, 1)
+      ! enc_imm64(8, SYS_EXIT)
+      ! enc_imm64(0, 101)
+      ! emit(enc_svc(0))
+      ! place(ok)
+      ^ 0
+    # 模块限定调用 `mod.fn(...)`，或字段访问 `x.f`
+    ? at_sym(l, 46) and l.kind != 0
+      ! lx_next(l)
+      ? !(l.kind == 2)
+        ! fail("'.' 后面要跟名字")
+        ^ 1
+      @ fname str = l.name
+      ! lx_next(l)
+      ? at_sym(l, 40)
+        ! cs_call(l, str.cat3(name, ".", fname))
+        ^ 0
+      ! cs_load_var(l, name)
+      ! cs_field_value(l, fname, str.hash(fname))
+      ^ 0
+    ? at_sym(l, 40)
+      ! cs_call(l, name)
+      ^ 0
+    ! cs_load_var(l, name)
+    ^ 0
+  ! fail(str.cat3(str.cat3("第 ", str.num(l.line), " 行：表达式里出现了看不懂的东西（"), l.name, "）"))
+  ^ 1
+
+= cs_args(l *Lx) int
+  @ n int = 0
+  ? at_sym(l, 41)
+    ! lx_next(l)
+    ^ 0
+  ! cs_expr(l)
+  ! tmp_push()
+  $ n = 1
+  ~ at_sym(l, 44) and l.kind != 0
+    ! lx_next(l)
+    ? at_sym(l, 41)
+      ~ (跳出)
+    ! cs_expr(l)
+    ! tmp_push()
+    $ n = n + 1
+  ? !at_sym(l, 41)
+    ! fail("函数调用的括号没闭合")
+    ^ 1
+  ! lx_next(l)
+  ^ n
+
+# 调用：本文件里有的函数直接回填；库函数先记名字（fi = -1），
+# 模块链接做好之前，--mod 模式下把调用点留成 nop 并计数。
+= cs_call(l *Lx, name str) int
+  @ fi int = fn_index(name)
+  ! lx_next(l)                        # '('
+  @ n int = cs_args(l)
+  ? fi >= 0
+    @ want int = list.get(g_fnnargs, fi)
+    ? want >= 0 and n != want
+      ! fail(str.cat3(str.cat3("第 ", str.num(l.line), " 行：'"), name, "' 的实参个数不对"))
+      ^ 1
+    $ g_etype = list.get(g_fnret, fi)
+  \
+    $ g_etype = 0
+  ? n > 8
+    ! fail("实参超过 8 个（寄存器不够）")
+    ^ 1
+  ! place_args(n)
+  @ p int = pc()
+  ! emit(0x94000000)
+  ! list.push(g_call_pos, p)
+  ! list.push(g_call_fn, fi)
+  ? fi < 0
+    $ g_unsup = g_unsup + 1
+  ^ 0
+
+# 丢弃一个调用的实参（占位内建用）
+= cs_drop_args(n int)
+  ~ n > 0
+    ! tmp_pop(0)
+    $ n = n - 1
+  ^ 0
+
+# ── 经典形式的顶层 ────────────────────────────────────────────────────
+
+= cs_import(l *Lx) int
+  ! lx_next(l)                        # import
+  ? l.kind == 3 and l.sym == 34
+    @ s0 int = l.pos
+    @ q0 int = s0
+    ~ q0 < l.src.len and cast(int, l.src.data[q0]) != 34
+      $ q0 = q0 + 1
+    ! list.push(g_imp_name, str.hash(str.slice(l.src, s0, q0)))
+    $ l.pos = q0 + 1
+    $ l.pend = q0 + 1
+    ! lx_next(l)
+    ^ 0
+  ! fail("import 后面要跟模块名（带引号）")
+  ^ 1
+
+= cs_struct(l *Lx) int
+  ! lx_next(l)                        # type
+  ? !(l.kind == 2)
+    ! fail("type 后面要跟类型名")
+    ^ 1
+  @ sth int = str.hash(l.name)
+  ! lx_next(l)
+  ? !(at_sym(l, 61))
+    ! fail("type 要写成 'type X = struct { ... }'")
+    ^ 1
+  ! lx_next(l)
+  ? !cs_kw(l, "struct")
+    ! fail("type 后面要跟 struct")
+    ^ 1
+  ! lx_next(l)
+  ? !at_sym(l, 123)
+    ! fail("struct 后面要 '{'")
+    ^ 1
+  ! lx_next(l)
+  @ off int = 0
+  ~ l.kind != 0 and !at_sym(l, 125) and g_err == 0
+    ? at_sym(l, 44) or at_sym(l, 59)
+      ! lx_next(l)
+    \
+      ? !(l.kind == 2)
+        ! fail("字段要写成 '名字: 类型'")
+        ^ 1
+      @ fh int = str.hash(l.name)
+      ! lx_next(l)
+      ? !at_sym(l, 58)
+        ! fail("字段要写成 '名字: 类型'")
+        ^ 1
+      ! lx_next(l)
+      ! cs_type(l)
+      ! st_add(sth, fh, off, cs_code())
+      $ off = off + 8
+  ? !at_sym(l, 125)
+    ! fail("struct 少了收尾的 '}'")
+    ^ 1
+  ! lx_next(l)
+  ^ 0
+
+= cs_global(l *Lx) int
+  ! lx_next(l)                        # var / let
+  ? !(l.kind == 2)
+    ! fail("var/let 后面要跟变量名")
+    ^ 1
+  @ name str = l.name
+  ! lx_next(l)
+  # `var x: T = …` 里的冒号要先吃掉（函数体内的 cs_decl 也是同一套写法）
+  ? at_sym(l, 58)
+    ! lx_next(l)
+  ! cs_type(l)
+  @ tname str = g_tyname
+  @ code int = type_code_of(tname, g_tystar)
+  @ addr int = glob_add(name, tname, code)
+  ? at_sym(l, 61) and lx_at(l, 0) != 61
+    ! lx_next(l)
+    ? at_sym(l, 34) and l.kind != 0
+      @ s1 int = l.pos
+      @ q1 int = s1
+      ~ q1 < l.src.len and cast(int, l.src.data[q1]) != 34
+        $ q1 = q1 + 1
+      @ lit str = str.slice(l.src, s1, q1)
+      ! list.push(g_gstr_pos, addr)
+      ! list.push(g_gstr_off, bytes.len(g_data))
+      ! put_le(g_data, lit.len, 8)
+      ! bytes.put_str(g_data, lit)
+      ! bytes.put(g_data, 0)
+      $ l.pos = q1 + 1
+      $ l.pend = q1 + 1
+      ! lx_next(l)
+      ^ 0
+    @ v int = read_const(l)
+    ? g_err != 0
+      ^ 1
+    ! glob_set(addr, v)
+  ^ 0
+
+= cs_fn(l *Lx) int
+  ! lx_next(l)                        # fn
+  ? !(l.kind == 2)
+    ! fail("fn 后面要跟函数名")
+    ^ 1
+  @ fname str = l.name
+  @ fh2 int = str.hash(fname)
+  ! lx_next(l)
+  @ pnames *list.List = list.new(4)
+  @ ptypes *list.List = list.new(4)
+  @ pcodes *list.List = list.new(4)
+  @ nargs int = 0
+  ? !at_sym(l, 40)
+    ! fail("函数名后面要 '('")
+    ^ 1
+  ! lx_next(l)
+  ~ l.kind != 0 and !at_sym(l, 41) and g_err == 0
+    ? at_sym(l, 44)
+      ! lx_next(l)
+    \
+      ? !(l.kind == 2)
+        ! fail("参数要写成 '名字: 类型'")
+        ^ 1
+      @ pn str = l.name
+      ! lx_next(l)
+      ? !at_sym(l, 58)
+        ! fail("参数要写成 '名字: 类型'")
+        ^ 1
+      ! lx_next(l)
+      ! cs_type(l)
+      ! list.push(pnames, str.hash(pn))
+      ! list.push(ptypes, str.hash(g_tyname))
+      ! list.push(pcodes, cs_code())
+      $ nargs = nargs + 1
+  ? !at_sym(l, 41)
+    ! fail("参数表没有闭合")
+    ^ 1
+  ! lx_next(l)
+  @ rcode int = 0
+  ? at_sym(l, 45) and l.kind != 0 and lx_at(l, 0) == 62
+    ! lx_next(l)
+    ! lx_next(l)
+    ! cs_type(l)
+    $ rcode = cs_code()
+
+  @ proidx int = fn_index(fname)
+  ? proidx >= 0
+    ! list.set(g_fnnargs, proidx, nargs)
+    ! list.set(g_fnret, proidx, rcode)
+    ! list.set(g_fnaddr, proidx, pc())
+  \
+    ! list.push(g_fnhash, fh2)
+    ! list.push(g_fnnargs, nargs)
+    ! list.push(g_fnret, rcode)
+    ! list.push(g_fnaddr, pc())
+
+  $ g_nslot = 0
+  $ g_tmpsz = 0
+  $ g_tmpmax = 0
+  ! list.clear(g_vhash)
+  ! list.clear(g_vslot)
+  ! list.clear(g_vtype)
+  ! list.clear(g_vcode)
+  ! list.clear(g_loop_top)
+  ! list.clear(g_loop_out)
+  ! list.push(g_subsp_at, pc())
+  ! list.push(g_subsp_cnt, 0)
+  ! emit(0xD10003FF)
+  ! emit(0xA90003E0)
+  ! emit(enc_mov_x29_sp())
+  @ i int = 0
+  ~ i < nargs
+    @ s int = new_slot_htc(list.get(pnames, i), list.get(ptypes, i), list.get(pcodes, i))
+    ? i < 8
+      ! str_slot(i, s)
+    $ i = i + 1
+  $ g_ret_lab = new_label()
+  ! cs_block(l)
+  ? g_err != 0
+    ^ 1
+  ! fix_frame()
+  ! place(g_ret_lab)
+  ! emit(enc_add_sp(g_fsize))
+  ! emit(enc_ldp_pair_at(29, 0))
+  ! emit(enc_ret())
+  ^ 0
+
+= cs_file(l *Lx) int
+  ~ l.kind != 0 and g_err == 0
+    ? at_sym(l, 59)
+      ! lx_next(l)
+    \ cs_kw(l, "import")
+      ! cs_import(l)
+    \ cs_kw(l, "type")
+      ! cs_struct(l)
+    \ cs_kw(l, "var") or cs_kw(l, "let")
+      ! cs_global(l)
+    \ cs_kw(l, "fn")
+      ! cs_fn(l)
+    \
+      ! fail(str.cat3(str.cat3("第 ", str.num(l.line), " 行：顶层认不出 '"), l.name, "'"))
+      ^ 1
+  ^ 0
+
+# 方言判据：第一个 token 是经典形式的关键字就当经典形式。
+# 宿主用的是「行首有没有 ^ $ \ @」（lingc.c:1541），这里更简单：
+# 引线形式的文件一定以标记开头，经典形式的文件一定以关键字开头。
+= is_classic(src str) int
+  @ l *Lx = g_scan
+  ! lx_reset(l, src)
+  ! lx_next(l)
+  ? l.kind == 2
+    ? l.name == "import" or l.name == "fn" or l.name == "type" or l.name == "var" or l.name == "let"
+      ^ 1
+  ^ 0
+
+# 经典形式的预扫描：`fn 名字(...)` 先登记名字与参数个数（数 ':' 的个数）
+= scan_fn_classic(src str)
+  @ l *Lx = g_scan
+  ! lx_reset(l, src)
+  ! lx_next(l)
+  ~ l.kind != 0
+    ? cs_kw(l, "fn")
+      ! lx_next(l)
+      ? l.kind == 2
+        @ fname3 str = l.name
+        ! lx_next(l)
+        @ n3 int = 0
+        @ depth int = 0
+        ? at_sym(l, 40)
+          ! lx_next(l)
+          $ depth = 1
+          ~ l.kind != 0 and depth > 0
+            ? at_sym(l, 40)
+              $ depth = depth + 1
+            ? at_sym(l, 41)
+              $ depth = depth - 1
+            ? at_sym(l, 58) and depth == 1
+              $ n3 = n3 + 1
+            ! lx_next(l)
+          # 空参数表时不会数到 ':'，n3 = 0 正好
+        ? fn_index(fname3) < 0
+          ! list.push(g_fnhash, str.hash(fname3))
+          ! list.push(g_fnnargs, n3)
           ! list.push(g_fnret, 0)
           ! list.push(g_fnaddr, 0 - 1)
     ! lx_next(l)
@@ -2208,9 +3493,20 @@
   $ g_tmpmax = 0
   $ g_err = 0
   $ g_ret_lab = 0 - 1
+  # g_scan 必须在 is_classic 之前分配：is_classic 用它重放第一个 token，
+  # 分配晚了就是往 null 上写字段（实测整条编译链变成死循环）。
+  $ g_scan = lx_new("")
+  $ g_imp_name = list.new(8)
+  $ g_unsup = 0
+  $ g_classic = is_classic(src)
 
-  # 先把所有顶层函数登记进表里：前向调用才有地方回填（见 scan_fns）
-  ! scan_fns(src)
+
+  # 先把所有顶层函数登记进表里：前向调用才有地方回填（见 scan_fns）。
+  # 两种方言各有一套登记器（`= 名` / `fn 名`）。
+  ? g_classic == 1
+    ! scan_fn_classic(src)
+  \
+    ! scan_fns(src)
 
   # 入口桩：bl main → exit(x0)
   @ entry_call int = pc()
@@ -2220,46 +3516,91 @@
   ! list.push(g_call_pos, entry_call)
   ! list.push(g_call_fn, 0)          # 先占位，解析完再把目标改成真正的 main
 
-  ! lx_next(l)
   @ nfn int = 0
-  ~ l.kind != 0 and g_err == 0
-    ? at_sym(l, 62)
-      ! lx_next(l)                        # 吃掉 '>'，然后把这一行剩下的记号跳完。
-      ~ l.kind != 0 and l.tokbol == 0     # 「先执行再判断」：只判断的话，遇到行首
-        ! lx_next(l)                      # 记号条件恒真，一次都不跑也永远退不出
-    \ at_sym(l, 61)
-      $ nfn = nfn + 1
-      ! parse_fn(l)
-    \ at_sym(l, 58)
-      ! parse_struct(l)
-    \ at_sym(l, 64) and l.tokbol == 1
-      ! parse_global(l)
-    \
-      ! fail(str.cat3("第 ", str.num(l.line), " 行：顶层只认 '> 引入'、': 结构体' 和 '= 函数'"))
-      ^ 1
+  ? g_classic == 1
+    ! lx_next(l)
+    ! cs_file(l)
+    $ nfn = list.len(g_fnhash)
+  \
+    ! lx_next(l)
+    ~ l.kind != 0 and g_err == 0
+      ? at_sym(l, 62)
+        ! lx_next(l)                        # 吃掉 '>'，然后把这一行剩下的记号跳完。
+        ~ l.kind != 0 and l.tokbol == 0     # 「先执行再判断」：只判断的话，遇到行首
+          ! lx_next(l)                      # 记号条件恒真，一次都不跑也永远退不出
+      \ at_sym(l, 61)
+        $ nfn = nfn + 1
+        ! parse_fn(l)
+      \ at_sym(l, 58)
+        ! parse_struct(l)
+      \ at_sym(l, 64) and l.tokbol == 1
+        ! parse_global(l)
+      \
+        ! fail(str.cat3("第 ", str.num(l.line), " 行：顶层只认 '> 引入'、': 结构体' 和 '= 函数'"))
+        ^ 1
 
   ? g_err != 0
     ^ 1
   ? nfn == 0
-    ! fail("源码里没有 '= 函数'")
+    ! fail("源码里没有函数定义")
     ^ 1
   @ mi int = fn_index("main")
   ? mi < 0
-    ! fail("源码里没有 '= main' 函数（可执行文件必须有入口）")
-    ^ 1
+    ? g_mod == 1
+      # --mod：只验「这个模块能不能编出来」，没有 main 就补一个返回 0 的空壳
+      ! synth_main()
+      $ mi = fn_index("main")
+    \
+      ! fail("源码里没有 'main' 函数（可执行文件必须有入口）")
+      ^ 1
   ! list.set(g_call_fn, 0, mi)
+
   ? patch_all() != 0
     ^ 1
   ^ link(out_path)
 
+# 造一个 `main() { return 0 }`：--mod 模式下编库模块用（库没有入口）
+= synth_main()
+  $ g_nslot = 0
+  $ g_tmpsz = 0
+  $ g_tmpmax = 0
+  ! list.clear(g_vhash)
+  ! list.clear(g_vslot)
+  ! list.clear(g_vtype)
+  ! list.clear(g_vcode)
+  ! list.clear(g_loop_top)
+  ! list.clear(g_loop_out)
+  ! list.push(g_fnhash, str.hash("main"))
+  ! list.push(g_fnnargs, 0)
+  ! list.push(g_fnret, 1)
+  ! list.push(g_fnaddr, pc())
+  ! list.push(g_subsp_at, pc())
+  ! list.push(g_subsp_cnt, 0)
+  ! emit(0xD10003FF)
+  ! emit(0xA90003E0)
+  ! emit(enc_mov_x29_sp())
+  ! fix_frame()
+  ! emit(enc_add_sp(g_fsize))
+  ! emit(enc_ldp_pair_at(29, 0))
+  ! emit(enc_ret())
+  ^ 0
+
 = main() int
-  ? args.user_count() < 1
-    ! io.println("用法：lingc <源文件.ling> [输出文件]")
-    ^ 2
-  @ path str = args.get(0)
+  @ path str = ""
   @ out str = "a.out"
-  ? args.user_count() >= 2
-    $ out = args.get(1)
+  @ i int = 0
+  ~ i < args.user_count()
+    @ a str = args.get(i)
+    ? a == "--mod"
+      $ g_mod = 1
+    \ path == ""
+      $ path = a
+    \
+      $ out = a
+    $ i = i + 1
+  ? path == ""
+    ! io.println("用法：lingc [--mod] <源文件.ling> [输出文件]")
+    ^ 2
   @ buf *byte = mem.alloc(SRC_MAX)
   @ n int = fs.read(path, buf, SRC_MAX)
   ? n <= 0
