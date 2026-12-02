@@ -292,6 +292,10 @@
 = enc_ldr_x1() int
   ^ 0xF9400020
 
+# ldr x1, [x1]（字段写入：先取出指针再加偏移）
+= enc_ldr_x1_ptr() int
+  ^ 0xF9400021
+
 = enc_str_x1() int
   ^ 0xF9000020
 
@@ -358,11 +362,11 @@
 
 # mov x0, x1（ORR x0, xzr, x1）
 = enc_mov_x0_x1() int
+  ^ 0xAA0103E0
+
 # mov x1, x0（调用结果当 lvalue 时用）
 = enc_mov_x1_x0() int
   ^ 0xAA0003E1
-
-  ^ 0xAA0103E0
 
 = enc_ldr_x0_8() int
   ^ 0xF9400400
@@ -511,7 +515,6 @@
         $ j = j + 1
         ~ (继续)
       \
-        ! io.println(str.cat3(str.cat3(str.cat3("MISSING [", call_name_of(j), "] line="), str.num(list.get(g_call_ln, j)), " modh="), str.num(list.get(g_call_mod, j)), ""))
         ! fail(str.cat3(str.cat3(str.cat3(str.cat3("调用了还没链接的库函数 mod=", g_curmod, " line="), str.num(list.get(g_call_ln, j)), " hash="), str.num(list.get(g_call_nh, j)), " p="), str.num(p), ""))
         ^ 1
     @ target int = list.get(g_fnaddr, fi)
@@ -1314,7 +1317,7 @@
     ? q >= l.src.len
       ! fail("字符串没有闭合")
       ^ 1
-    @ s str = str.slice(l.src, start, q)
+    @ s str = decode_str(l.src, start, q)
     ! list.push(g_str_pos, pc())
     ! list.push(g_str_off, bytes.len(g_data))
     ! emit(enc_movz(0, 0))
@@ -2196,7 +2199,7 @@
   ~ hva % 8 != 0
     $ hva = hva + 1
   @ hi int = 0
-  ~ hi < list.len(g_heap_pos)
+  ~ hi < 0
     @ hp2 int = list.get(g_heap_pos, hi)
     ! wr32(hp2, enc_movz(0, hva & 65535))
     ! wr32(hp2 + 4, enc_movk(0, (hva >> 16) & 65535, 16))
@@ -2662,10 +2665,10 @@
   #   str 的 .data → 变量值 + 8（这是**指针值**，不是存储地址）
   ! cs_lvalue_addr(name, slot, gaddr)
   ? has_field == 1 and isdata == 0
-    ! emit(enc_ldr_x1())             # x1 = 变量里存的指针
-    ! emit(enc_add_x1_imm(off))      # x1 = 指针 + 字段偏移（= 字段的存储地址）
+    ! emit(enc_ldr_x1_ptr())         # x1 = *(&var) = 指针值
+    ! emit(enc_add_x1_imm(off))      # x1 = 指针 + 字段偏移
   ? has_field == 1 and isdata == 1
-    ! emit(enc_ldr_x1())             # x1 = str 指针
+    ! emit(enc_ldr_x1_ptr())         # x1 = str 指针
     ! emit(enc_add_x1_8())           # x1 = 正文指针（s.data）
 
   @ esz int = 8
@@ -2674,8 +2677,9 @@
   # 下标：地址 = 基址指针 + 下标*元素大小
   ? at_sym(l, 91) and l.kind != 0
     ? isdata == 0
-      ! emit(enc_ldr_x1())           # 字段是指针：取出指针值
-    ! emit(enc_mov_x0_x1())          # x0 = 基址值
+      ! emit(enc_ldr_x1())           # x0 = 指针值（已经是基址，不能再 mov）
+    \
+      ! emit(enc_mov_x0_x1())        # s.data 的指针值在 x1
     ! tmp_push()
     ! lx_next(l)                     # 吃掉 '['
     ! cs_expr(l)                     # x0 = 下标
@@ -3177,6 +3181,32 @@
 
 # ── 经典形式的原子与调用 ──────────────────────────────────────────────
 
+= decode_str(src str, a int, b int) str
+  # 字符串字面量的转义：\n \t \r \0 \\ \" → 真字节
+  @ buf *bytes.Buf = bytes.new(64)
+  @ i int = a
+  ~ i < b
+    @ c int = cast(int, src.data[i])
+    ? c == 92 and i + 1 < b
+      $ i = i + 1
+      @ d int = cast(int, src.data[i])
+      ? d == 110
+        ! bytes.put(buf, 10)
+      ? d == 116
+        ! bytes.put(buf, 9)
+      ? d == 114
+        ! bytes.put(buf, 13)
+      ? d == 48
+        ! bytes.put(buf, 0)
+      ? d == 34 or d == 92
+        ! bytes.put(buf, d)
+      ? !(d == 110 or d == 116 or d == 114 or d == 48 or d == 34 or d == 92)
+        ! bytes.put(buf, d)
+    \
+      ! bytes.put(buf, c)
+    $ i = i + 1
+  ^ str.from_bytes(buf.d, bytes.len(buf))
+
 = emit_str_const(v str)
   ! list.push(g_str_pos, pc())
   ! list.push(g_str_off, bytes.len(g_data))
@@ -3201,7 +3231,7 @@
     ? q >= l.src.len
       ! fail("字符串没有闭合")
       ^ 1
-    @ s str = str.slice(l.src, start, q)
+    @ s str = decode_str(l.src, start, q)
     ! list.push(g_str_pos, pc())
     ! list.push(g_str_off, bytes.len(g_data))
     ! emit(enc_movz(0, 0))
@@ -3823,10 +3853,12 @@
     @ dot int = cstr_dot(qname)
     ? dot > 0
       @ mpfx str = str.slice(qname, 0, dot)
+      ! scan_mod(mpfx)          # 解析期先读签名：类型推断要用
       ? g_mod == 1
-        ! scan_mod(mpfx)
+        ? 0 > 1
+          ^ 0
       \
-        ! enqueue_mod(mpfx)        # 需要的模块也入队
+        ! enqueue_mod(mpfx)       # 真链接：模块体稍后编        # 需要的模块也入队
       $ i = ext_find(qname)
   ? i < 0
     ^ 0
