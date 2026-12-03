@@ -386,10 +386,10 @@
 # 地址算到 x0 上，写回去的是别的地方，退出码看不出错（实测 c=32 写成 5）。
 # add x0, x29, #(-off)：本地数组放在 x29 下面（负偏移）
 = enc_add_x0_fp_imm(imm int) int
-  ^ 0x91000000 | (29 << 5) | (imm & 4095)
+  ^ 0x91000000 | (29 << 5) | ((imm & 4095) << 10)
 
 = enc_add_x0_fp_neg(off int) int
-  ^ 0x91000000 | (29 << 5) | ((0 - off) & 4095)
+  ^ 0x91000000 | (29 << 5) | (((0 - off) & 4095) << 10)
 
 = enc_add_x1_fp(slot int) int
   ^ 0x910003A1 | ((((slot * 16) + 16) & 4095) << 10)
@@ -2128,7 +2128,17 @@
   # 帧 = 局部槽区 + 表达式求值的临时栈区 + 寄存器保存处。
   # 临时栈区在局部槽之下（sp 往低走），峰值不够就会踩调用者的栈 ——
   # 这种错不报错，只是结果莫名其妙（-5+100/4 得 251 而不是 20）。
-  @ want int = (g_nslot + g_tmpmax + 3) * 16 + g_farr
+  # 本地数组排在槽区之后：地址 = x29 + 8*槽位数 + 数组偏移（槽位数此刻才定）
+  @ ai int = 0
+  ~ ai < list.len(g_arr_at)
+    @ aat int = list.get(g_arr_at, ai)
+    @ aoff int = list.get(g_arr_off, ai)
+    ! wr32(aat, enc_add_x0_fp_imm(g_nslot * 16 + 16 + aoff))
+    $ ai = ai + 1
+  @ want int = (g_nslot + g_tmpmax + 3) * 16
+  @ need int = g_nslot * 16 + 16 + g_farr + 16
+  ? need > want
+    $ want = need
   ~ want % 16 != 0
     $ want = want + 16 - want % 16
   ? want > 4095
@@ -2640,7 +2650,9 @@
     $ g_farr = g_farr + g_tycnt * esz
     ~ g_farr % 8 != 0
       $ g_farr = g_farr + 8 - g_farr % 8
-    ! emit(enc_add_x0_fp_neg(g_farr))
+    ! list.push(g_arr_at, pc())
+    ! list.push(g_arr_off, g_farr)
+    ! emit(0x910003E0)               # add x0, x29, #0（fix_frame 回填真偏移）
     ! store_slot(slot)
   @ inft int = 0
   ? code == 0 and tname == ""
@@ -3842,6 +3854,9 @@
   ^ 0
 
 = cs_fn(l *Lx) int
+  $ g_farr = 0
+  ! list.clear(g_arr_at)
+  ! list.clear(g_arr_off)
   ! lx_next(l)                        # fn
   ? !(l.kind == 2)
     ! fail("fn 后面要跟函数名")
@@ -4325,6 +4340,8 @@
   $ g_pend_buf = bytes.new(256)
   $ g_pend_off = list.new(16)
   $ g_heap_pos = list.new(8)
+  $ g_arr_at = list.new(4)
+  $ g_arr_off = list.new(4)
   $ g_curmod = ""
   $ g_curmodh = 0
   $ g_ext_name = list.new(16)

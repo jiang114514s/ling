@@ -85,6 +85,15 @@ fn main() -> int {
 }
 """
 
+RT_IO_NUM = """import "io"
+
+fn main() -> int {
+    ! io.println(7)
+    ! io.println(1234)
+    ^ 0
+}
+"""
+
 RT_IO = """import "io"
 
 fn main() -> int {
@@ -200,6 +209,22 @@ def main():
             code = run([LING, "x", boot]).returncode
             ok = code == 1
             print("%s rt-num      期望=1 得到=%d" % ("PASS" if ok else "FAIL", code))
+            fails += 0 if ok else 1
+
+        # 6) 整数重载：println(int) 要打印数字（走 str.num）
+        src = os.path.join(work, "m6.ling")
+        open(src, "w", encoding="utf-8").write(RT_IO_NUM)
+        boot = os.path.join(work, "m6.elf")
+        r = run([LING, "x", boot3, "--rt", RT_COMMON, "--rtsys", RT_SYS, src, boot])
+        if not os.path.exists(boot):
+            print("FAIL rt-io-num: 编不出")
+            sys.stderr.write((r.stderr + r.stdout).decode("utf-8", "replace"))
+            fails += 1
+        else:
+            rr = run([LING, "x", boot])
+            out = rr.stdout.decode("utf-8", "replace").replace("\r", "").strip()
+            ok = out == "7\n1234" and rr.returncode == 0
+            print("%s rt-io-num    期望=7/1234 得到=%r" % ("PASS" if ok else "FAIL", out))
             fails += 0 if ok else 1
 
         print("LINK-SMOKE=%s" % ("PASS" if fails == 0 else "FAIL"))
