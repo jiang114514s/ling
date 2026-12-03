@@ -525,6 +525,7 @@
     ? j < list.len(g_callsig)
       $ sg3 = list.get(g_callsig, j)
     @ ov3 int = resolve_overload_h(list.get(g_call_nh, j), na3, sg3)
+    ? j < 4
     ? ov3 >= 0
       $ fi = ov3
     ? ov3 != fi
