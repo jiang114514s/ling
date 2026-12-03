@@ -346,6 +346,27 @@ LINK-SMOKE=PASS  fixture=10 · rt-mem=42 · rt-io='hello ling' · local-arr=7 ·
 重载解析仍然**关着** —— 打开后 `g_callna` 在模块编译路径上只累到 1 项（其余 153），
 说明还有一个推表点没走 `call_rec`，下一轮查清再开。
 
+
+### ✅ 第十步（本轮）：重载解析开起来了
+
+上一轮说「`g_callna` 只剩 1 项」，本轮找到了原因：`cs_call`（经典形式）里我替换时
+**只删了半段**，留下了 `pc()` + `emit(bl)` + 五张表的老写法，而 `call_rec()` 只被
+`emit_alloc` 和入口桩用到。更糟的是替换又插了一份 `pc()`/`emit`，导致**第一条 `bl` 没被回填**
+（产物一执行就死循环 —— `io.println("hi")` 跑 10 秒不返回）。删掉重复的 `pc()/emit`、
+让 `cs_call` 也走 `call_rec()` 之后，八张表就对齐了。
+
+现在的行为（实测）：
+
+```
+LINK-SMOKE=PASS  fixture=10 · rt-mem=42 · rt-io='hello ling' · local-arr=7 · rt-num=1
+io.println(1234)  → 打印 1234        # 选中 println(int)
+io.println("hi")  → 打印 hi          # 选中 println(str)
+```
+
+**已知未达标**：每个函数里**第一个**调用点会选错重载 —— `io.println(7)` 打出空行，
+而同一函数里紧接着的 `io.println(8)` 正常打 `8`。怀疑是该调用点的
+`g_callsig` 记成了 0（`at0` 基准在函数首语句时算错），下一轮从这里查。
+
 ### ⬜ 第五步：不动点
 
 ```

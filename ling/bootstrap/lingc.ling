@@ -524,7 +524,7 @@
       $ na3 = list.get(g_callna, j)
     ? j < list.len(g_callsig)
       $ sg3 = list.get(g_callsig, j)
-    @ ov3 int = 0 - 1      # 同上
+    @ ov3 int = resolve_overload_h(list.get(g_call_nh, j), na3, sg3)
     ? ov3 >= 0
       $ fi = ov3
     ? ov3 != fi
@@ -3309,8 +3309,6 @@
   @ ap int = pc()
   ! emit(0x94000000)
   ! call_rec(ap, fn_lookup("mem.alloc"), "mem.alloc", 1, 0, 0)
-  ! list.push(g_call_ln, 0)
-  ! list.push(g_call_mod, g_curmodh)
   ^ 0
 
 = cs_atom(l *Lx) int
@@ -3698,7 +3696,7 @@
   ! lx_next(l)                        # '('
   @ n int = cs_args(l)
   # 重载解析：按实参类型挑最匹配的那一个（宿主 lingc.c 的 resolve_call 同构）
-  @ ov int = 0 - 1        # 重载解析暂关：g_callna 表在模块编译里只剩 1 项，见 README
+  @ ov int = resolve_overload(name, n, fn_sig_of_args(at0, n))
   ? ov >= 0 and fi < 0
     $ fi = ov
   ? fi >= 0
@@ -3726,12 +3724,7 @@
     ^ 0
   @ p int = pc()
   ! emit(0x94000000)
-  ! list.push(g_call_pos, p)
-  ! list.push(g_call_fn, fi)
-  ! list.push(g_call_nh, str.hash(qual(name)))
-  ! call_name_push(qual(name))
-  ! list.push(g_call_ln, l.line)
-  ! list.push(g_call_mod, g_curmodh)
+  ! call_rec(p, fi, qual(name), n, fn_sig_of_args(at0, n), l.line)
   ? fi < 0
     $ g_unsup = g_unsup + 1
   ^ 0
