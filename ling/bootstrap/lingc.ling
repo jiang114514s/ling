@@ -526,8 +526,8 @@
       $ sg3 = list.get(g_callsig, j)
     @ ov3 int = 0 - 1      # 同上
     ? ov3 >= 0
-    ? ov3 >= 0
       $ fi = ov3
+    ? ov3 != fi
     ? fi < 0
       # 名字哈希兜底（函数是链接之后才出现的）
       @ nh int = list.get(g_call_nh, j)
@@ -2731,7 +2731,13 @@
     ! emit(enc_ldr_x1_ptr())         # x1 = str 指针
     ! emit(enc_add_x1_8())           # x1 = 正文指针（s.data）
 
+  # 元素大小：只在下标赋值（`p[i] = v`）时按变量自己的类型码取；
+  # 普通赋值 `x = v` 不能改它，否则指针会被按字节写坏。
   @ esz int = 8
+  ? at_sym(l, 91) and l.kind != 0 and has_field == 0
+    $ fcode = var_code(name)
+    ? fcode == 0
+      $ fcode = glob_code(name)
   ? fcode == 9
     $ esz = 1
   # 下标：地址 = 基址指针 + 下标*元素大小
@@ -3280,6 +3286,18 @@
   ! bytes.put(g_data, 0)
   ^ 0
 
+= call_rec(pos int, fi int, nm str, na int, sg int, ln int)
+  # 一处登记，八张表同步增长（曾经因为分开推导致重载解析读到错位数据）
+  ! list.push(g_call_pos, pos)
+  ! list.push(g_call_fn, fi)
+  ! list.push(g_call_nh, str.hash(nm))
+  ! list.push(g_callsig, sg)
+  ! list.push(g_callna, na)
+  ! call_name_push(nm)
+  ! list.push(g_call_ln, ln)
+  ! list.push(g_call_mod, g_curmodh)
+  ^ 0
+
 = emit_alloc(size int)
   ? g_mod == 1
     # --mod（进度尺）：只验「能不能编」，不发调用
@@ -3290,12 +3308,7 @@
     ! enqueue_mod("mem")
   @ ap int = pc()
   ! emit(0x94000000)
-  ! list.push(g_call_pos, ap)
-  ! list.push(g_call_fn, fn_lookup("mem.alloc"))
-  ! list.push(g_call_nh, str.hash("mem.alloc"))
-  ! list.push(g_callsig, 0)
-  ! list.push(g_callna, 1)
-  ! call_name_push("mem.alloc")
+  ! call_rec(ap, fn_lookup("mem.alloc"), "mem.alloc", 1, 0, 0)
   ! list.push(g_call_ln, 0)
   ! list.push(g_call_mod, g_curmodh)
   ^ 0
@@ -3685,10 +3698,9 @@
   ! lx_next(l)                        # '('
   @ n int = cs_args(l)
   # 重载解析：按实参类型挑最匹配的那一个（宿主 lingc.c 的 resolve_call 同构）
-  @ ov int = 0 - 1        # 重载解析暂关：实参类型表未对齐，见 README
+  @ ov int = 0 - 1        # 重载解析暂关：g_callna 表在模块编译里只剩 1 项，见 README
   ? ov >= 0 and fi < 0
     $ fi = ov
-  ? name == "make" or name == "num"
   ? fi >= 0
     @ want int = list.get(g_fnnargs, fi)
     ? want >= 0 and n != want
@@ -4341,14 +4353,7 @@
   ! emit(0x94000000)
   ! enc_imm64(8, SYS_EXIT)
   ! emit(enc_svc(0))
-  ! list.push(g_call_pos, entry_call)
-  ! list.push(g_call_fn, 0)          # 先占位，解析完再把目标改成真正的 main
-  ! list.push(g_call_nh, 0)          # 入口桩：名字哈希留 0
-  ! list.push(g_callsig, 0)
-  ! list.push(g_callna, 0)
-  ! list.push(g_call_ln, 0)
-  ! call_name_push("")
-  ! list.push(g_call_mod, 0)
+  ! call_rec(entry_call, 0, "", 0, 0, 0)   # 入口桩：解析完再把目标改成 main
 
   @ nfn int = 0
   ? g_classic == 1

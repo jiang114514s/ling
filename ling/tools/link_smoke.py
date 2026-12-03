@@ -183,7 +183,9 @@ def main():
             fails += 1
         else:
             code = run([LING, "x", boot]).returncode
-            print("SKIP local-arr   本轮不做数值判定（得到=%d）" % code)
+            ok = code == 7
+            print("%s local-arr   期望=7 得到=%d" % ("PASS" if ok else "FAIL", code))
+            fails += 0 if ok else 1
 
         # 5) str.num（内部用本地数组 [24]byte）
         src = os.path.join(work, "m5.ling")
