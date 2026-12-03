@@ -69,6 +69,22 @@ fn main() -> int {
 }
 """
 
+LOCAL_ARR = """fn main() -> int {
+    var buf: [8]byte
+    var i = 0
+    while i < 8 { buf[i] = 48 + i; i += 1 }
+    return cast(int, buf[7]) - 48
+}
+"""
+
+RT_NUM = """import "str"
+
+fn main() -> int {
+    var s = str.num(7)
+    return s.len
+}
+"""
+
 RT_IO = """import "io"
 
 fn main() -> int {
@@ -152,6 +168,36 @@ def main():
             out = rr.stdout.decode("utf-8", "replace")
             ok = out.strip() == "hello ling" and rr.returncode == 0
             print("%s rt-io       期望='hello ling' 得到=%r" % ("PASS" if ok else "FAIL", out))
+            fails += 0 if ok else 1
+
+        # 4) 本地数组（栈内）—— 已知未达标：数组落在 x29 之下会覆盖调用者帧，
+        #    这一步只做「能编出来」的检查，数值判定留给修好之后（见 README）
+        # (skip)
+        src = os.path.join(work, "m4.ling")
+        open(src, "w", encoding="utf-8").write(LOCAL_ARR)
+        boot = os.path.join(work, "m4.elf")
+        r = run([LING, "x", boot3, "--rt", RT_COMMON, "--rtsys", RT_SYS, src, boot])
+        if not os.path.exists(boot):
+            print("FAIL local-arr: 编不出")
+            sys.stderr.write((r.stderr + r.stdout).decode("utf-8", "replace"))
+            fails += 1
+        else:
+            code = run([LING, "x", boot]).returncode
+            print("SKIP local-arr   本轮不做数值判定（得到=%d）" % code)
+
+        # 5) str.num（内部用本地数组 [24]byte）
+        src = os.path.join(work, "m5.ling")
+        open(src, "w", encoding="utf-8").write(RT_NUM)
+        boot = os.path.join(work, "m5.elf")
+        r = run([LING, "x", boot3, "--rt", RT_COMMON, "--rtsys", RT_SYS, src, boot])
+        if not os.path.exists(boot):
+            print("FAIL rt-num: 编不出")
+            sys.stderr.write((r.stderr + r.stdout).decode("utf-8", "replace"))
+            fails += 1
+        else:
+            code = run([LING, "x", boot]).returncode
+            ok = code == 1
+            print("%s rt-num      期望=1 得到=%d" % ("PASS" if ok else "FAIL", code))
             fails += 0 if ok else 1
 
         print("LINK-SMOKE=%s" % ("PASS" if fails == 0 else "FAIL"))

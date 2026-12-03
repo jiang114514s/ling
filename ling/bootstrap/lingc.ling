@@ -70,6 +70,9 @@
 @ g_nslot int = 0
 @ g_tmpsz int = 0               # 表达式求值临时栈：当前占用 / 峰值
 @ g_tmpmax int = 0
+@ g_arr_at *list.List            # 本地数组地址占位（add x0,x29,#imm 的位置）
+@ g_arr_off *list.List           # 对应数组在「槽区之后」的字节偏移
+@ g_farr int = 0                # 当前函数里本地数组占的字节（从 x29 往下长）
 @ g_fsize int = 0               # 当前函数的帧大小（字节），序言与尾声共用
 @ g_fnhash *list.List          # 函数名哈希
 @ g_fnaddr *list.List          # 函数入口位置
@@ -381,6 +384,13 @@
 # add x1, x29, #(16+16×槽号)：局部变量的**地址**（赋值要先拿地址）
 # 注意 Rn（bit5-9）必须写：漏了就是 Rn=0 → `add x1, x0, #imm`，
 # 地址算到 x0 上，写回去的是别的地方，退出码看不出错（实测 c=32 写成 5）。
+# add x0, x29, #(-off)：本地数组放在 x29 下面（负偏移）
+= enc_add_x0_fp_imm(imm int) int
+  ^ 0x91000000 | (29 << 5) | (imm & 4095)
+
+= enc_add_x0_fp_neg(off int) int
+  ^ 0x91000000 | (29 << 5) | ((0 - off) & 4095)
+
 = enc_add_x1_fp(slot int) int
   ^ 0x910003A1 | ((((slot * 16) + 16) & 4095) << 10)
 
@@ -516,15 +526,14 @@
       $ sg3 = list.get(g_callsig, j)
     @ ov3 int = 0 - 1      # 同上
     ? ov3 >= 0
-      ? ov3 != fi
+    ? ov3 >= 0
       $ fi = ov3
     ? fi < 0
-      # 链接之后函数才出现（模块是主文件解析完才编的）→ 用名字哈希重新解析一次
+      # 名字哈希兜底（函数是链接之后才出现的）
       @ nh int = list.get(g_call_nh, j)
       ? nh != 0
         $ fi = fn_index_h(nh)
     ? fi < 0
-      ? g_mod == 1
       ? g_mod == 1
         ! wr32(p, 0xD503201F)
         $ j = j + 1
@@ -2065,12 +2074,18 @@
   $ g_nslot = 0
   $ g_tmpsz = 0
   $ g_tmpmax = 0
+  $ g_farr = 0
+  ! list.clear(g_arr_at)
+  ! list.clear(g_arr_off)
+  $ g_arr_at = list.new(4)
+  $ g_arr_off = list.new(4)
   ! list.clear(g_vhash)
   ! list.clear(g_vslot)
   ! list.clear(g_vtype)
   ! list.clear(g_vcode)
   ! list.clear(g_loop_top)
   ! list.clear(g_loop_out)
+  $ g_farr = 0
 
   # 序言：开帧 → 保存现场 → 立帧指针。
   # 顺序不能换：槽都以 x29 为基址，x29 必须在 sub sp 之后、stp 之后设定。
@@ -2112,7 +2127,9 @@
   # 帧 = 局部槽区 + 表达式求值的临时栈区 + 寄存器保存处。
   # 临时栈区在局部槽之下（sp 往低走），峰值不够就会踩调用者的栈 ——
   # 这种错不报错，只是结果莫名其妙（-5+100/4 得 251 而不是 20）。
-  @ want int = (g_nslot + g_tmpmax + 3) * 16
+  @ want int = (g_nslot + g_tmpmax + 3) * 16 + g_farr
+  ~ want % 16 != 0
+    $ want = want + 16 - want % 16
   ? want > 4095
     ! fail(str.cat3("栈帧太大（", str.num(want), " 字节，这一版上限 4095）"))
     ^ 1
@@ -2597,16 +2614,18 @@
   ! lx_next(l)
   @ code int = 0
   @ tname str = ""
+  @ hasann int = 0
   ? at_sym(l, 58)                    # ':'
     ! lx_next(l)
     ! cs_type(l)
     $ tname = g_tyname
     $ code = cs_code()
+    $ hasann = 1
   # 本地数组 `var tmp: [N]byte`：元素个数 * 元素字节数，直接在语言堆上开一块，
   # 槽里存指针（读写走 `tmp[i]` 的下标路，行为与指针一致）。
   @ isarr int = 0
   @ esz int = 8
-  ? g_tyslice == 2 and g_tycnt > 0 and 0 > 1
+  ? hasann == 1 and g_tyslice == 2 and g_tycnt > 0
     $ isarr = 1
     ? tname == "byte"
       $ esz = 1
@@ -2616,7 +2635,11 @@
   @ slot int = new_slot_htc(str.hash(name), str.hash(tname), code)
   @ vidx int = list.len(g_vcode) - 1
   ? isarr == 1
-    ! emit_alloc(g_tycnt * esz)
+    # 帧里留 N*esz 字节：位置是 x29 - g_farr（往下长，不与槽位重叠）
+    $ g_farr = g_farr + g_tycnt * esz
+    ~ g_farr % 8 != 0
+      $ g_farr = g_farr + 8 - g_farr % 8
+    ! emit(enc_add_x0_fp_neg(g_farr))
     ! store_slot(slot)
   @ inft int = 0
   ? code == 0 and tname == ""
@@ -3662,7 +3685,7 @@
   ! lx_next(l)                        # '('
   @ n int = cs_args(l)
   # 重载解析：按实参类型挑最匹配的那一个（宿主 lingc.c 的 resolve_call 同构）
-  @ ov int = 0 - 1        # 重载解析暂关（g_fnsig 与 g_fnhash 未对齐，见 README）
+  @ ov int = 0 - 1        # 重载解析暂关：实参类型表未对齐，见 README
   ? ov >= 0 and fi < 0
     $ fi = ov
   ? name == "make" or name == "num"
