@@ -1,0 +1,20 @@
+> io
+> dyn
+
+= main() int
+  @ v *dyn.Vec = dyn.vec(2)
+  ! dyn.push(v, 10)
+  ! dyn.push(v, 20)
+  ! dyn.push(v, 30)
+  ! dyn.set(v, 1, 99)
+  @ t *dyn.Text = dyn.text()
+  ! dyn.add(t, "动态:")
+  ! dyn.add_num(t, dyn.get(v, 1))
+  ! dyn.add(t, ",len=")
+  ! dyn.add_num(t, dyn.len(v))
+  ! io.println(dyn.string(t))
+  ! io.println(dyn.pop(v))
+  ! io.println(dyn.len(v))
+  ! dyn.text_free(t)
+  ! dyn.free(v)
+  ^ 0

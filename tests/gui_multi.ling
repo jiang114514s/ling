@@ -1,0 +1,12 @@
+> io
+> gui
+
+= main() int
+  @ a int = gui.window("窗口A")
+  @ b int = gui.window("窗口B")
+  ! gui.text(a, "A文本")
+  ! gui.text(b, "B文本")
+  ! gui.refresh(b)
+  ! gui.close(a)
+  ! gui.close(b)
+  ^ 0

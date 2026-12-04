@@ -1,0 +1,63 @@
+# 翎 · 最小单测框架：计数 + 失败即报，done() 给退出码
+import "io"
+import "str"
+import "mem"
+
+type Suite = struct { pass: int, fail: int, total: int, cur: str, quiet: bool }
+
+var g: *Suite = null
+
+fn suite() -> *Suite {
+    if g == null {
+        var s: *Suite = mem.alloc(40)
+        assert(s != null)
+        s.pass = 0 s.fail = 0 s.total = 0
+        s.cur = ""
+        s.quiet = false
+        g = s
+    }
+    return g
+}
+
+fn quiet(q: bool) { suite().quiet = q }
+fn section(name: str) {
+    suite().cur = name
+    if !suite().quiet { io.println("── " + name) }
+}
+
+fn ok(cond: bool, msg: str) {
+    var s = suite()
+    s.total += 1
+    if cond {
+        s.pass += 1
+        if !s.quiet { io.println("  ✓ " + msg) }
+    } else {
+        s.fail += 1
+        io.println("  ✗ " + msg + "   （在 " + s.cur + "）")
+    }
+}
+
+fn eq_int(got: int, want: int, msg: str) {
+    if got == want { ok(true, msg) ; return }
+    var s = suite()
+    s.total += 1 s.fail += 1
+    io.println("  ✗ " + msg + "：得到 " + str.num(got) + "，期望 " + str.num(want))
+}
+
+fn eq_str(got: str, want: str, msg: str) {
+    if str.eq(got, want) { ok(true, msg) ; return }
+    var s = suite()
+    s.total += 1 s.fail += 1
+    io.println("  ✗ " + msg + "：得到 \"" + got + "\"，期望 \"" + want + "\"")
+}
+
+fn passed() -> int { return suite().pass }
+fn fail_count() -> int { return suite().fail }
+fn total() -> int { return suite().total }
+
+fn done() -> int {
+    var s = suite()
+    io.println("────── " + str.num(s.pass) + "/" + str.num(s.total) + " 通过，"
+               + str.num(s.fail) + " 失败")
+    return s.fail == 0 ? 0 : 1
+}

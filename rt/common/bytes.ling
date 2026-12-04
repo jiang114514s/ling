@@ -1,0 +1,64 @@
+# 翎 · 可变字节缓冲 —— 拼协议包、攒文本都靠它，扩容按 2 倍走
+import "mem"
+
+type Buf = struct { n: int, cap: int, d: *byte }
+
+let CHUNK_MIN = 32
+
+fn new(cap: int) -> *Buf {
+    var b: *Buf = mem.alloc(24)
+    assert(b != null)
+    var c = cap
+    if c < CHUNK_MIN { c = CHUNK_MIN }
+    b.d = mem.alloc(c)
+    assert(b.d != null)
+    b.n = 0
+    b.cap = c
+    return b
+}
+
+fn reserve(b: *Buf, extra: int) {
+    if b.n + extra <= b.cap { return }
+    var nc = b.cap
+    while nc < b.n + extra { nc = nc * 2 }
+    var nd = mem.alloc(nc)
+    assert(nd != null)
+    var i = 0
+    while i < b.n { nd[i] = b.d[i] i += 1 }
+    mem.free(b.d)
+    b.d = nd
+    b.cap = nc
+}
+
+fn put(b: *Buf, v: int) {
+    reserve(b, 1)
+    b.d[b.n] = cast(byte, v)
+    b.n += 1
+}
+fn put_str(b: *Buf, s: str) {
+    reserve(b, s.len)
+    var i = 0
+    while i < s.len { b.d[b.n + i] = s.data[i] i += 1 }
+    b.n += s.len
+}
+fn put_num(b: *Buf, v: int) { put_str(b, str.num(v)) }
+fn put_le32(b: *Buf, v: int) {
+    put(b, v & 255)
+    put(b, (v >> 8) & 255)
+    put(b, (v >> 16) & 255)
+    put(b, (v >> 24) & 255)
+}
+fn at(b: *Buf, i: int) -> int {
+    assert(i >= 0 and i < b.n)
+    return cast(int, b.d[i])
+}
+fn len(b: *Buf) -> int { return b.n }
+fn clear(b: *Buf) { b.n = 0 }
+
+fn to_str(b: *Buf) -> str {
+    var s = str.make(b.n)
+    var i = 0
+    while i < b.n { s.data[i] = b.d[i] i += 1 }
+    return s
+}
+fn free(b: *Buf) { mem.free(b.d); mem.free(b) }

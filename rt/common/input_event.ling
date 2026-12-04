@@ -1,0 +1,20 @@
+# 翎运行时 · 把标准输入包成事件
+#
+# pump(q, kind, now, limit) 读取最多 limit 行已经到达的标准输入，每行变成
+# 一个协议输出。这里的“事件”是输入事件源，不改变 event 回调签名；
+# 调用者仍可以用 event.add 安排后续时间事件。
+import "io"
+import "str"
+
+fn pump(kind: int, limit: int) -> int {
+    var n = 0
+    var i = 0
+    while i < limit {
+        var line = io.read_line()
+        if line.len == 0 and io.eof() { break }
+        io.println("@@LING:输入:" + str.num(kind) + ":" + line + "@@")
+        n += 1
+        i += 1
+    }
+    return n
+}

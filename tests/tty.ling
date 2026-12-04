@@ -1,0 +1,9 @@
+import "tty"
+
+fn main() -> int {
+    tty.println(tty.bold() + "粗体" + tty.reset() + " 普通")
+    tty.println(tty.fg(1) + "红色" + tty.reset())
+    tty.println(tty.underline() + "下划线" + tty.reset())
+    tty.println(tty.fg_rgb(255, 128, 0) + "橙色" + tty.reset())
+    return 0
+}

@@ -1,0 +1,63 @@
+# 翎 运行时 · FreeBSD 后端（aarch64）
+#
+# 形状和 Linux 一样（svc #0，号在 x8），但号表是 FreeBSD 自己的；
+# 而且 FreeBSD 的 clock_gettime 号不同、uname 不是系统调用。
+let NR_exit     = 1
+let NR_read     = 3
+let NR_write    = 4
+let NR_close    = 6
+let NR_getpid   = 20
+let NR_yield    = 333
+let NR_openat   = 478
+let NR_clock    = 532
+let AT_FDCWD    = -100
+let O_RDONLY    = 0
+let CLOCK_MONO  = 1
+let NR_nanosleep = 243
+
+var ts: [16]int
+var ub: [390]byte
+
+fn write(fd: int, p: *byte, n: int) -> int { return sys_raw(NR_write, fd, p, n) }
+fn write_str(s: str) -> int { return write(1, s.data, s.len) }
+fn exit(code: int) { sys_raw(NR_exit, code); while true { } }
+fn getpid() -> int { return sys_raw(NR_getpid) }
+fn yield()         { sys_raw(NR_yield) }
+
+// 从标准输入读一段（fd=0）。返回字节数，0 = 输入结束，负数出错。
+fn read_stdin(buf: *byte, n: int) -> int { return sys_raw(NR_read, 0, buf, n) }
+
+fn read_file(path: str, buf: *byte, n: int) -> int {
+    var fd = sys_raw(NR_openat, AT_FDCWD, path.data, O_RDONLY, 0)
+    if fd < 0 { return -1 }
+    var got = sys_raw(NR_read, fd, buf, n)
+    sys_raw(NR_close, fd)
+    if got < 0 { return -1 }
+    return got
+}
+
+fn uptime_ms() -> int {
+    var ok = sys_raw(NR_clock, CLOCK_MONO, addr_of(ts[0]))
+    if ok != 0 { return -1 }
+    return ts[0] * 1000 + ts[1] / 1000000
+}
+
+fn unsupported() -> int { return -1 }
+fn uname(out: *byte) -> int { return unsupported() }
+fn sysname() -> str { return "FreeBSD" }      # FreeBSD 的 uname(3) 在 libc 里，不是系统调用
+fn open(path: str, flags: int) -> int { return sys_raw(NR_openat, AT_FDCWD, path.data, flags, 0) }
+fn close(fd: int) -> int { return sys_raw(NR_close, fd) }
+fn fork() -> int { return unsupported() }
+fn spawn(path: str) -> int { return unsupported() }
+fn wait(st: *int) -> int { return unsupported() }
+fn kill(pid: int, sig: int) -> int { return unsupported() }
+fn signal(sig: int, h: int) -> int { return unsupported() }
+fn sigreturn(pc: int) -> int { return unsupported() }
+fn has_files() -> bool { return true }
+fn sleep_ms(ms: int) -> int {
+    ts[0] = ms / 1000
+    ts[1] = (ms % 1000) * 1000000
+    return sys_raw(NR_nanosleep, addr_of(ts[0]), 0, 0, 0)
+}
+
+fn init() { }

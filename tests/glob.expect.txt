@@ -1,0 +1,32 @@
+ok   *.ling 匹配 a.ling
+ok   *.ling 不匹配 a.c
+ok   精确相等
+ok   精确不等
+ok   空模式匹配空串
+ok   空模式不匹配非空
+ok   纯星号匹配一切
+ok   尾部星号
+ok   头部星号
+ok   中缀星号
+ok   星号要吃掉中间
+ok   星号吃空
+ok   ? 匹配一个字符
+ok   ? 不多匹配
+ok   ? 不匹配空
+ok   * 不跨 /
+ok   匹配同段
+ok   match 可跨 /
+ok   字符集命中
+ok   字符集未命中
+ok   范围命中
+ok   范围未命中
+ok   取反命中
+ok   取反未命中
+ok   *.expect.txt
+ok   中文文件名
+ok   深层路径
+ok   多星号不炸
+ok   多星号命中
+ok   前缀 abc
+ok   前缀为空
+失败 0 条

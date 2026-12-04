@@ -1,0 +1,44 @@
+# 结构体、指针、函数指针：给形状排序
+import "io"
+import "list"
+import "mem"
+import "sort"
+
+type Shape = struct { kind: int, r: int }
+
+fn area(s: *Shape) -> int {
+    if s.kind == 0 { return s.r * s.r * 3 }          # 圆的粗略面积
+    return s.r * s.r                                  # 正方形
+}
+
+fn cmp_area(a: int, b: int) -> int { return a - b }   # a、b 是 *Shape
+
+fn main() -> int {
+    var l = list.new(4)
+    for k in 0..6 {
+        var s: *Shape = mem.alloc(16)
+        s.kind = k % 2
+        s.r = 7 - k
+        list.push(l, cast(int, s))
+    }
+    sort.sort(l, cmp_area_ptr)
+    io.println("按面积升序：")
+    var i = 0
+    while i < list.len(l) {
+        var s: *Shape = cast(*Shape, list.get(l, i))
+        io.print("  kind=")
+        io.print(s.kind)
+        io.print(" r=")
+        io.print(s.r)
+        io.print(" area=")
+        io.println(area(s))
+        i += 1
+    }
+    return 0
+}
+
+fn cmp_area_ptr(a: int, b: int) -> int {
+    var x: *Shape = cast(*Shape, a)
+    var y: *Shape = cast(*Shape, b)
+    return area(x) - area(y)
+}

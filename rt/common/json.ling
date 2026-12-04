@@ -1,0 +1,240 @@
+# 翎 · JSON：一棵树，节点用「类型 + 三格」压平，不引泛型也能表达
+import "bytes"
+import "list"
+import "mem"
+
+let J_NULL = 0
+let J_NUM  = 1
+let J_STR  = 2
+let J_BOOL = 3
+let J_ARR  = 4
+let J_OBJ  = 5
+
+type J = struct {
+    kind: int,
+    num: int,              # J_NUM / J_BOOL(0/1)
+    str: str,              # J_STR，以及对象的键
+    kids: *list.List,      # J_ARR / J_OBJ：子节点（存的是 *J 的地址）
+    keys: *list.List      # J_OBJ：键名顺序（存的是 str 指针的整数形式）
+}
+
+fn node(kind: int) -> *J {
+    var j: *J = mem.alloc(48)
+    assert(j != null)
+    j.kind = kind
+    j.num = 0
+    j.str = ""
+    j.kids = null
+    j.keys = null
+    return j
+}
+fn jnum(v: int) -> *J { var j = node(J_NUM) j.num = v return j }
+fn jstr(v: str) -> *J { var j = node(J_STR) j.str = v return j }
+fn jbool(v: bool) -> *J { var j = node(J_BOOL) j.num = v ? 1 : 0 return j }
+fn jnull() -> *J { return node(J_NULL) }
+fn jarr() -> *J { var j = node(J_ARR) j.kids = list.new(4) return j }
+fn jobj() -> *J {
+    var j = node(J_OBJ)
+    j.kids = list.new(4)
+    j.keys = list.new(4)
+    return j
+}
+
+fn set(o: *J, key: str, v: *J) {
+    assert(o.kind == J_OBJ)
+    list.push(o.keys, cast(int, key))   # 存 str 值本身（头指针），别存 .data
+    list.push(o.kids, cast(int, v))
+}
+fn push(a: *J, v: *J) { assert(a.kind == J_ARR) list.push(a.kids, cast(int, v)) }
+
+fn at(a: *J, i: int) -> *J { return cast(*J, list.get(a.kids, i)) }
+fn nkids(a: *J) -> int { return list.len(a.kids) }
+
+fn find(o: *J, key: str) -> *J {
+    if o == null or o.kind != J_OBJ { return null }
+    var i = 0
+    while i < list.len(o.keys) {
+        var k: str = cast_str(list.get(o.keys, i))
+        if str.eq(k, key) { return cast(*J, list.get(o.kids, i)) }
+        i += 1
+    }
+    return null
+}
+# 沿键路径取值：a.b.c 形式，找不到返回 null
+fn dig(o: *J, path: str) -> *J {
+    var cur = o
+    var start = 0
+    var i = 0
+    while i <= path.len {
+        if i == path.len or path.data[i] == 46 {
+            var k = str.slice(path, start, i)
+            cur = find(cur, k)
+            if cur == null { return null }
+            start = i + 1
+        }
+        i += 1
+    }
+    return cur
+}
+
+fn has(o: *J, key: str) -> bool { return find(o, key) != null }
+
+fn cast_str(addr: int) -> str { return cast(str, addr) }
+
+# ---------- 序列化 ----------
+fn esc(b: *bytes.Buf, s: str) {
+    bytes.put(b, 34)
+    var i = 0
+    while i < s.len {
+        var c = s.data[i]
+        if c == 34 { bytes.put_str(b, "\\\"") }
+        elif c == 92 { bytes.put_str(b, "\\\\") }
+        elif c == 10 { bytes.put_str(b, "\\n") }
+        elif c == 9 { bytes.put_str(b, "\\t") }
+        elif c < 32 { bytes.put_str(b, "\\u00") bytes.put_num(b, c) }
+        else { bytes.put(b, cast(int, c)) }
+        i += 1
+    }
+    bytes.put(b, 34)
+}
+
+fn dump_v(j: *J, b: *bytes.Buf) {
+    if j == null { bytes.put_str(b, "null") return }
+    if j.kind == J_NULL { bytes.put_str(b, "null") }
+    elif j.kind == J_NUM { bytes.put_num(b, j.num) }
+    elif j.kind == J_BOOL { bytes.put_str(b, j.num != 0 ? "true" : "false") }
+    elif j.kind == J_STR { esc(b, j.str) }
+    elif j.kind == J_ARR {
+        bytes.put(b, 91)
+        var i = 0
+        while i < list.len(j.kids) {
+            if i > 0 { bytes.put(b, 44) }
+            dump_v(cast(*J, list.get(j.kids, i)), b)
+            i += 1
+        }
+        bytes.put(b, 93)
+    } else {
+        bytes.put(b, 123)
+        var i = 0
+        while i < list.len(j.kids) {
+            if i > 0 { bytes.put(b, 44) }
+            esc(b, cast_str(list.get(j.keys, i)))
+            bytes.put(b, 58)
+            dump_v(cast(*J, list.get(j.kids, i)), b)
+            i += 1
+        }
+        bytes.put(b, 125)
+    }
+}
+
+fn dump(j: *J) -> str {
+    var b = bytes.new(64)
+    dump_v(j, b)
+    var s = bytes.to_str(b)
+    bytes.free(b)
+    return s
+}
+
+# ---------- 解析 ----------
+var p: str = ""
+var pos: int = 0
+
+fn skip_ws() {
+    while pos < p.len {
+        var c = p.data[pos]
+        if c == 32 or c == 9 or c == 10 or c == 13 { pos += 1 } else { return }
+    }
+}
+fn peek() -> int { skip_ws(); return pos < p.len ? cast(int, p.data[pos]) : -1 }
+
+fn parse_str_into() -> str {
+    var b = bytes.new(16)
+    pos += 1                                   # 吃掉开引号
+    while pos < p.len {
+        var c = p.data[pos]
+        if c == 34 { pos += 1 break }
+        if c == 92 {
+            pos += 1
+            if pos >= p.len { break }
+            var e = p.data[pos]
+            if e == 110 { bytes.put(b, 10) }
+            elif e == 116 { bytes.put(b, 9) }
+            elif e == 114 { bytes.put(b, 13) }
+            else { bytes.put(b, cast(int, e)) }
+            pos += 1
+            continue
+        }
+        bytes.put(b, cast(int, c))
+        pos += 1
+    }
+    var s = bytes.to_str(b)
+    bytes.free(b)
+    return s
+}
+
+fn parse_num() -> int {
+    skip_ws()
+    var neg = false
+    if pos < p.len and p.data[pos] == 45 { neg = true pos += 1 }
+    var v = 0
+    while pos < p.len {
+        var c = p.data[pos]
+        if c < 48 or c > 57 { break }
+        v = v * 10 + cast(int, c - 48)
+        pos += 1
+    }
+    return neg ? -v : v
+}
+
+fn parse_val() -> *J {
+    var c = peek()
+    if c == 123 { return parse_obj() }
+    if c == 91 { return parse_arr() }
+    if c == 34 { return jstr(parse_str_into()) }
+    if c == 116 { pos += 4 return jbool(true) }
+    if c == 102 { pos += 5 return jbool(false) }
+    if c == 110 { pos += 4 return jnull() }
+    return jnum(parse_num())
+}
+
+fn parse_arr() -> *J {
+    var a = jarr()
+    pos += 1
+    skip_ws()
+    if pos < p.len and p.data[pos] == 93 { pos += 1 return a }
+    while pos < p.len {
+        list.push(a.kids, cast(int, parse_val()))
+        skip_ws()
+        if pos < p.len and p.data[pos] == 44 { pos += 1 continue }
+        if pos < p.len and p.data[pos] == 93 { pos += 1 }
+        break
+    }
+    return a
+}
+
+fn parse_obj() -> *J {
+    var o = jobj()
+    pos += 1
+    skip_ws()
+    if pos < p.len and p.data[pos] == 125 { pos += 1 return o }
+    while pos < p.len {
+        skip_ws()
+        var k = parse_str_into()
+        skip_ws()
+        pos += 1                                   # 冒号
+        var v = parse_val()
+        list.push(o.keys, cast(int, k))      # 同上：str 值是头指针
+        list.push(o.kids, cast(int, v))
+        skip_ws()
+        if pos < p.len and p.data[pos] == 44 { pos += 1 continue }
+        if pos < p.len and p.data[pos] == 125 { pos += 1 }
+        break
+    }
+    return o
+}
+
+fn parse(s: str) -> *J {
+    p = s
+    pos = 0
+    return parse_val()
+}

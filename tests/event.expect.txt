@@ -1,0 +1,15 @@
+周期 kind=9 value=7
+fired=1
+周期 kind=9 value=7
+事件 kind=1 value=10
+fired=2
+cancelled=1
+事件 kind=2 value=30
+周期 kind=9 value=7
+周期 kind=9 value=7
+fired=3
+cancelled_again=0
+cancelled_live=1
+fired=0
+alive=0
+left=0

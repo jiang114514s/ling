@@ -1,0 +1,41 @@
+# textkit 的主模块：`import "textkit"` 就是它
+import "str"
+import "bytes"
+
+fn slug(s: str) -> str {
+    var b = bytes.new(s.len)
+    var i = 0
+    var prev_dash = false
+    while i < s.len {
+        var c = s.data[i]
+        if c >= 65 and c <= 90 { c = c + 32 }
+        if (c >= 97 and c <= 122) or (c >= 48 and c <= 57) {
+            bytes.put(b, cast(int, c))
+            prev_dash = false
+        } elif c == 32 or c == 45 or c == 95 or c == 46 or c == 47 {
+            if !prev_dash and bytes.len(b) > 0 { bytes.put(b, 45) prev_dash = true }
+        }
+        i += 1
+    }
+    if bytes.len(b) > 0 {
+        var t = bytes.to_str(b)
+        if t.data[t.len - 1] == 45 { return str.slice(t, 0, t.len - 1) }
+        return t
+    }
+    return ""
+}
+
+# 单词频次：外部库也能只依赖标准库
+fn word_count(text: str, word: str) -> int {
+    var n = 0
+    var i = 0
+    while i + word.len <= text.len {
+        var hit = true
+        var j = 0
+        while j < word.len { if text.data[i + j] != word.data[j] { hit = false break } j += 1 }
+        if hit { n += 1 i += word.len } else { i += 1 }
+    }
+    return n
+}
+
+fn version() -> str { return "textkit 0.3.1" }

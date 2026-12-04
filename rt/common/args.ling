@@ -1,0 +1,60 @@
+# 翎 · 命令行参数
+#
+# 参数向量是内核压在入口栈上的，_start 已经把它接进来了（见 gen_start）。
+# WrenOS 的 EL0 现在没有参数向量，那里 raw_argc() 就是 0 —— 库不撒谎。
+import "str"
+fn count() -> int { return raw_argc() }
+
+fn at(i: int) -> str {
+    if i < 0 or i >= raw_argc() { return "" }
+    var v: **byte = cast(**byte, raw_argv())
+    return str.from_cstr(v[i])
+}
+
+fn argv0() -> str { return at(0) }
+fn has_args() -> bool { return raw_argc() > 0 }
+
+# 第 n 个「用户参数」（跳过程序名）
+fn get(n: int) -> str { return at(n + 1) }
+fn user_count() -> int {
+    var c = raw_argc()
+    return c > 0 ? c - 1 : 0
+}
+
+fn flag(name: str) -> bool {
+    var i = 1
+    while i < raw_argc() { if str.eq(at(i), name) { return true } i += 1 }
+    return false
+}
+
+fn value_of(name: str) -> str {
+    var i = 1
+    while i < raw_argc() {
+        if str.eq(at(i), name) and i + 1 < raw_argc() { return at(i + 1) }
+        i += 1
+    }
+    return ""
+}
+
+fn join(start: int) -> str {
+    var out = ""
+    var i = start
+    while i < raw_argc() {
+        if i > start { out = out + " " }
+        out = out + at(i)
+        i += 1
+    }
+    return out
+}
+
+fn dump() {
+    io.println("参数共 " + str.num(raw_argc()) + " 个（含程序名）")
+    var i = 0
+    while i < raw_argc() {
+        io.print("  [")
+        io.print(i)
+        io.print("] ")
+        io.println(at(i))
+        i += 1
+    }
+}

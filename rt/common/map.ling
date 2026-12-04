@@ -1,0 +1,102 @@
+# 翎 · 整数哈希表（开放寻址 + 线性探测 + 自动扩容）
+# 值也是 64 位字：可以是 int，也可以是 cast(int, ptr) 的指针。
+import "mem"
+
+type Map = struct { n: int, cap: int, ks: *int, vs: *int, used: *byte }
+
+fn new(cap: int) -> *Map {
+    var m: *Map = mem.alloc(40)
+    assert(m != null)
+    init(m, cap)
+    return m
+}
+
+fn init(m: *Map, cap: int) {
+    var c = 16
+    while c < cap { c = c * 2 }
+    m.ks = mem.alloc(c * 8)
+    m.vs = mem.alloc(c * 8)
+    m.used = mem.alloc(c)
+    assert(m.ks != null)
+    m.cap = c
+    m.n = 0
+}
+
+fn hash(k: int) -> int {
+    var x = k ^ (k >> 33)
+    x = x * 0xff51afd7ed558ccd
+    x ^= x >> 33
+    x = x * 0xc4ceb9fe1a85ec53
+    x ^= x >> 33
+    return x & 0x7FFFFFFFFFFFFFFF
+}
+
+fn grow(m: *Map) {
+    var oldc = m.cap
+    var oldk = m.ks
+    var oldv = m.vs
+    var oldu = m.used
+    init(m, oldc * 2)
+    var i = 0
+    while i < oldc {
+        if oldu[i] != 0 { put(m, oldk[i], oldv[i]) }
+        i += 1
+    }
+    mem.free(oldk) mem.free(oldv) mem.free(oldu)
+}
+
+fn slot(m: *Map, k: int) -> int {
+    var mask = m.cap - 1
+    var i = hash(k) & mask
+    while m.used[i] != 0 {
+        if m.ks[i] == k { return i }
+        i = (i + 1) & mask
+    }
+    return -(i + 1)                  # 负数 = 空位（取反保证 -0 不出现）
+}
+
+fn put(m: *Map, k: int, v: int) {
+    if (m.n + 1) * 4 > m.cap * 3 { grow(m) }
+    var s = slot(m, k)
+    if s < 0 { s = -(s + 1) m.n += 1 }
+    m.ks[s] = k
+    m.vs[s] = v
+    m.used[s] = 1
+}
+
+fn get(m: *Map, k: int) -> int { return get_or(m, k, 0) }
+
+fn get_or(m: *Map, k: int, dflt: int) -> int {
+    var s = slot(m, k)
+    if s < 0 { return dflt }
+    return m.vs[s]
+}
+
+fn has(m: *Map, k: int) -> bool { return slot(m, k) >= 0 }
+fn len(m: *Map) -> int { return m.n }
+
+# 遍历：回调 fn(m, k, v) 形式没有，直接把第 idx 个已用键吐出来
+fn key_at(m: *Map, idx: int) -> int {
+    var i = 0
+    var c = 0
+    while i < m.cap {
+        if m.used[i] != 0 {
+            if c == idx { return m.ks[i] }
+            c += 1
+        }
+        i += 1
+    }
+    return 0
+}
+fn val_at(m: *Map, idx: int) -> int {
+    var i = 0
+    var c = 0
+    while i < m.cap {
+        if m.used[i] != 0 {
+            if c == idx { return m.vs[i] }
+            c += 1
+        }
+        i += 1
+    }
+    return 0
+}

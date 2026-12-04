@@ -1,0 +1,73 @@
+# 翎 · 收尾示范：文本 → 词频 → 排序 → JSON，全用库拼，不碰一行 C
+import "io"
+import "str"
+import "map"
+import "list"
+import "sort"
+import "json"
+import "textkit"
+import "test"
+
+let TEXT = "the quick brown fox jumps over the lazy dog the fox runs and the dog sleeps"
+
+fn main() -> int {
+    var counts = map.new(16)
+    var words = map.new(16)        # 哈希 → 词本体（str 值就是个指针，装进 64 位字刚好）
+    var start = 0
+    var i = 0
+    var total = 0
+    while i <= TEXT.len {
+        if i == TEXT.len or TEXT.data[i] == 32 {
+            if i > start {
+                var w = str.slice(TEXT, start, i)
+                var k = str.hash(w)
+                map.put(counts, k, map.get_or(counts, k, 0) + 1)
+                map.put(words, k, cast(int, w))
+                total += 1
+            }
+            start = i + 1
+        }
+        i += 1
+    }
+
+    # 词频存在 map 里没顺序，抄进列表按「频次降序、同频按哈希升序」排
+    var pairs = list.new(map.len(counts))
+    for j in 0..map.len(counts) {
+        list.push(pairs, map.key_at(counts, j))
+    }
+    g_counts = counts          # 先备好状态：翎没有闭包，cmp_freq 只能读全局或参数
+    g_words = words
+    sort.sort(pairs, cmp_freq)
+
+    io.println("词数=" + str.num(total) + " 不同词=" + str.num(map.len(counts)))
+    var root = json.jobj()
+    var top = json.jarr()
+    for j in 0..5 {
+        var k = list.get(pairs, j)
+        var one = json.jobj()
+        json.set(one, "word", json.jstr(cast(str, map.get(words, k))))
+        json.set(one, "freq", json.jnum(map.get(counts, k)))
+        io.println("  " + cast(str, map.get(words, k)) + "  " + str.num(map.get(counts, k)) + " 次")
+        json.push(top, one)
+    }
+    json.set(root, "top", top)
+    json.set(root, "distinct", json.jnum(map.len(counts)))
+    json.set(root, "slug", json.jstr(textkit.slug(TEXT)))
+    io.println(json.dump(root))
+
+    test.section("wordfreq")
+    test.eq_int(map.get_or(counts, str.hash("the"), 0), 4, "the 出现 4 次")
+    test.eq_int(map.get_or(counts, str.hash("fox"), 0), 2, "fox 出现 2 次")
+    test.ok(map.get(counts, list.get(pairs, 0)) >= map.get(counts, list.get(pairs, 4)), "首位频次不低于末位")
+    return test.done()
+}
+
+var g_counts: *map.Map = null
+var g_words: *map.Map = null
+
+fn cmp_freq(a: int, b: int) -> int {
+    var fa = map.get(g_counts, a)
+    var fb = map.get(g_counts, b)
+    if fa != fb { return fb - fa }
+    return a - b
+}

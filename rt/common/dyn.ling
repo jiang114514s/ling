@@ -1,0 +1,99 @@
+# 翎运行时 · 动态容器
+#
+# 这里的“动态”是运行时动态：容量按需增长，数据可以在程序运行中创建、
+# 修改、追加、弹出。元素统一为 64 位字，int 与指针都能放进去。
+import "mem"
+import "str"
+
+type Vec = struct { n: int, cap: int, d: *int }
+
+fn vec(cap: int) -> *Vec {
+    var c = cap
+    if c < 4 { c = 4 }
+    var v: *Vec = mem.alloc(24)
+    assert(v != null)
+    v.d = mem.alloc(c * 8)
+    assert(v.d != null)
+    v.n = 0
+    v.cap = c
+    return v
+}
+
+fn grow(v: *Vec) {
+    var nc = v.cap * 2
+    var nd: *int = mem.alloc(nc * 8)
+    assert(nd != null)
+    var i = 0
+    while i < v.n { nd[i] = v.d[i]; i += 1 }
+    mem.free(v.d)
+    v.d = nd
+    v.cap = nc
+}
+
+fn push(v: *Vec, x: int) {
+    if v.n >= v.cap { grow(v) }
+    v.d[v.n] = x
+    v.n += 1
+}
+
+fn pop(v: *Vec) -> int {
+    if v.n == 0 { return 0 }
+    v.n -= 1
+    return v.d[v.n]
+}
+
+fn get(v: *Vec, i: int) -> int {
+    assert(i >= 0 and i < v.n)
+    return v.d[i]
+}
+
+fn set(v: *Vec, i: int, x: int) {
+    assert(i >= 0 and i < v.n)
+    v.d[i] = x
+}
+
+# 删除一个元素：后面的元素左移，保持顺序。
+fn remove(v: *Vec, i: int) {
+    assert(i >= 0 and i < v.n)
+    var j = i
+    while j + 1 < v.n {
+        v.d[j] = v.d[j + 1]
+        j += 1
+    }
+    v.n -= 1
+}
+
+fn len(v: *Vec) -> int { return v.n }
+fn clear(v: *Vec) { v.n = 0 }
+
+fn free(v: *Vec) {
+    if v == null { return }
+    mem.free(v.d)
+    mem.free(v)
+}
+
+# 动态文本构造器：避免循环里反复手写 concat。
+type Text = struct { b: *Vec }
+
+fn text() -> *Text {
+    var t: *Text = mem.alloc(8)
+    assert(t != null)
+    t.b = vec(8)
+    return t
+}
+
+fn add(t: *Text, s: str) {
+    var i = 0
+    while i < s.len { push(t.b, cast(int, s.data[i])); i += 1 }
+}
+
+fn add_num(t: *Text, n: int) { add(t, str.num(n)) }
+
+fn string(t: *Text) -> str {
+    var s = str.make(t.b.n)
+    var i = 0
+    while i < t.b.n { s.data[i] = cast(byte, t.b.d[i]); i += 1 }
+    return s
+}
+
+fn text_free(t: *Text) { if t != null { free(t.b); mem.free(t) } }

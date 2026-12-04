@@ -1,0 +1,35 @@
+# 埃氏筛：堆上切片 + 计数
+import "io"
+import "mem"
+
+fn sieve(n: int) -> int {
+    var mark = slice(bool, n + 1)
+    var i = 2
+    var cnt = 0
+    while i <= n {
+        if !mark[i] {
+            cnt += 1
+            var j = i * i
+            while j <= n { mark[j] = true j += i }
+        }
+        i += 1
+    }
+    return cnt
+}
+
+fn main() -> int {
+    for k in 10..70000 by 10000 {
+        io.print("π(")
+        io.print(k)
+        io.print(") = ")
+        io.println(sieve(k))
+    }
+    io.println("堆用量 = " + fmt_bytes(mem.stats()))
+    return 0
+}
+
+fn fmt_bytes(n: int) -> str {
+    if n < 1024 { return str.num(n) + " B" }
+    if n < 1024 * 1024 { return str.num(n / 1024) + " KiB" }
+    return str.num(n / 1048576) + " MiB"
+}

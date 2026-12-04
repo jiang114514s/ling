@@ -1,0 +1,3 @@
+@@LING:输入:7:hello@@
+@@LING:输入:7:second@@
+pumped=2

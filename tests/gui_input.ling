@@ -1,0 +1,15 @@
+> io
+> gui
+> dyn
+
+= main() int
+  @ w int = gui.window("输入名字")
+  @ name str = gui.input(w, "你的名字")
+  ! gui.refresh(w)
+  @ t *dyn.Text = dyn.text()
+  ! dyn.add(t, "你好：")
+  ! dyn.add(t, name)
+  ! gui.text(w, dyn.string(t))
+  ! dyn.text_free(t)
+  ! gui.close(w)
+  ^ 0

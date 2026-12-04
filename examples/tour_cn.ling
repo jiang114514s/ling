@@ -1,0 +1,117 @@
+※ 翎 · 中文形式教程示范程序：每一段对应 docs/TUTORIAL.md 的一课，可直接跑
+※ 这份文件与 tour.ling 功能等价，纯用中文形式关键字与记号
+
+引入 "io"
+引入 "str"
+引入 "math"
+引入 "bytes"
+引入 "path"
+引入 "map"
+引入 "list"
+引入 "sort"
+引入 "json"
+
+类型 书 = 结构 { 书名：文本、页数：整数、读完：布尔 }
+
+函数 横幅（标题：文本） {
+    io.println("\n── " + 标题 + " " + str.repeat_char('-', math.max(0, 26 - 标题.len * 2)))
+}
+
+函数 main（）→ 整数 {
+    io.println("@@LING-BEGIN@@")        ※ 跨系统逐字比对的哨兵（见 scripts/cross_check.sh）
+    横幅("1 变量与类型")
+    设 答案 = 42                         ※ 设 不可再赋值
+    可变 试了 = 0
+    可变 开关 = 真
+    可变 首字 = "L"                      ※ 字符字面量用字符串（中文多字节不能当单字节）
+    io.println(首字)
+    io.println(答案)
+    io.println(试了)
+    io.println(开关)
+    io.println("严格 布尔：如果 答案 { } 会编译失败，必须写 答案 != 0")
+    可变 转字节 = cast(字节, 答案)
+    io.println(转字节)
+
+    横幅("2 控制流")
+    可变 和 = 0
+    循 i 于 0..11 步 2 { 和 += i }
+    io.println(和)
+    可变 n = 0
+    当 真 {
+        n += 1
+        如果 n % 3 == 0 { 继续 }
+        如果 n > 10 { 打断 }
+    }
+    io.println(n)
+
+    横幅("3 函数 / 重载 / 函数指针")
+    io.println(倍(21))
+    io.println(倍("翎"))
+    可变 f：*无 = 倍_int               ※ 函数名当值 = 函数地址（函数指针）
+    io.println(f(100))
+
+    横幅("4 文本与切片")
+    可变 s = "翎 language"
+    io.println(s.len)
+    io.println(str.upper(s))
+    io.println(str.slice(s, 0, 3))     ※ 按字节切：0..3 正好是一个中文字（UTF-8 3 字节）
+    io.println(str.trim("  去空白  "))
+    io.println(str.hex(0xDEADBEEF))
+    可变 b = bytes.new(8)
+    bytes.put_str(b, "帧:")
+    bytes.put_le32(b, 7)
+    io.println(bytes.len(b))
+
+    横幅("5 聚合类型：地址即值，形参传引用")
+    可变 书1：书
+    书1 的 书名 = "将进酒"
+    书1 的 页数 = 128
+    书1 的 读完 = 假
+    标记读完(书1)                       ※ 传引用：里面改的就是外面这个
+    io.println(书1 的 读完)
+    可变 书架 = slice(书, 2)            ※ 堆上切片，元素是 8 字节对齐的结构体
+    书架[0] 的 页数 = 10
+    io.println(书架.len)
+
+    横幅("7 JSON：零泛型也能表达树")
+    可变 根 = json.jobj()
+    json.set(根, "名字", json.jstr("翎"))
+    json.set(根, "页数", json.jnum(128))
+    可变 标签 = json.jarr()
+    json.push(标签, json.jstr("os"))
+    json.push(标签, json.jbool(真))
+    json.set(根, "tags", 标签)
+    可变 文本 = json.dump(根)
+    io.println(文本)
+    可变 回 = json.parse(文本)
+    io.println(json.dig(回, "页数").num)
+
+    横幅("8 缓行：函数退出时倒序结算")
+    关资源()
+    io.print(缓行痕迹) io.nl()
+
+    横幅("9 运行时自查（持久：二进制知道自己用了哪些库）")
+    ※ 依赖指纹里有 target=os 名字，属于系统相关行 —— 这里只印「有几条」，
+    ※ 让 tour 的输出在六个目标上可比（想看差异探针跑 examples/clock.ling）
+    io.println("依赖条目=" + str.num(str.count_of(ling_deps(), 10)))
+    io.println("sizeof(整数)=" + str.num(sizeof(整数)) + " sizeof(书)=" + str.num(sizeof(书))
+               + " sizeof(*整数)=" + str.num(sizeof(*整数)))
+    io.println("@@LING-END@@")
+    返回 0
+}
+
+※ 重载的两个版本：倍(整数) 与 倍(文本)
+函数 倍_int（x：整数）→ 整数 { 返回 x * 2 }
+函数 倍(x：整数）→ 整数 { 返回 倍_int(x) }
+函数 倍(x：文本）→ 文本 { 返回 x + x }
+
+可变 缓行痕迹 = ""
+函数 关资源() {
+    缓行 缓行痕迹 = 缓行痕迹 + "②"
+    缓行 缓行痕迹 = 缓行痕迹 + "①"
+    缓行痕迹 = 缓行痕迹 + "干活"
+}
+
+函数 标记读完(b：书） {
+    b 的 读完 = 真
+}

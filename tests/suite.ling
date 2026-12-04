@@ -1,0 +1,186 @@
+# 翎 · 一致性回归套件
+#
+# 这份程序的输出在 WrenOS 与 Linux/Android 上必须逐字节相同（所以这里不打印
+# pid、时钟这类系统相关值）。系统相关的探查放在 examples/sysinfo.ling。
+import "io"
+import "mem"
+import "str"
+import "list"
+import "sort"
+import "fmt"
+
+type Vec = struct { x: int, y: int, tag: str }
+type Node = struct { val: int, next: *Node }
+
+fn fib(n: int) -> int {
+    if n < 2 { return n }
+    return fib(n - 1) + fib(n - 2)
+}
+
+fn gcd(a: int, b: int) -> int {
+    var x = a
+    var y = b
+    while y != 0 {
+        var t = x % y
+        x = y
+        y = t
+    }
+    return x
+}
+
+# 传引用：聚合类型作为形参时不复制，函数里改的就是调用方的那个
+fn bump(v: *Vec) {
+    v.x = v.x + 1
+}
+
+fn touch(v: Vec) {
+    v.y = v.y + 10
+}
+
+var log_lines: *list.List = null
+var ok_calls = 0
+
+fn short_true() -> bool { ok_calls += 1 return true }
+fn short_false() -> bool { ok_calls += 1 return false }
+
+fn note(msg: str) {
+    if log_lines == null { log_lines = list.new(8) }
+    list.push(log_lines, cast(int, msg.data))
+}
+
+# defer 的结算时机：登记后进栈，函数退出时按「后登记先执行」倒序跑。
+# 写在块里的 defer 也是函数退出时跑（不是块结束），所以顺序只看登记先后。
+var trace = ""
+
+fn scoped() -> int {
+    trace = trace + "进入;"
+    defer trace = trace + "退出A;"
+    {
+        defer trace = trace + "退出B;"
+        trace = trace + "内层;"
+    }
+    defer trace = trace + "退出C;"
+    return 0
+}
+
+fn main() -> int {
+    io.println("@@LING-BEGIN@@")
+    io.println("== 1 算术与优先级 ==")
+    io.println(2 + 3 * 4)
+    io.println((2 + 3) * 4)
+    io.println(17 % 5)
+    io.println(-17 / 5)
+    io.println(1 << 10)
+    io.println(1024 >> 3)
+    io.println(0xF0 ^ 0x0F)
+    io.println(6 & 3)
+    io.println(6 | 3)
+    io.println(gcd(48, 18))
+    io.println(fib(20))
+
+    io.println("== 2 布尔与短路 ==")
+    io.println(true and false)
+    io.println(true or false)
+    io.println(!(3 > 5))
+    if short_true() or short_false() { io.println("左真则短路：只该看到一行 ok") }
+    io.println(ok_calls)
+
+    io.println("== 3 字符串 ==")
+    io.println("翎" + "语")
+    io.println(str.num(20260914))
+    io.println(str.num(-42))
+    io.println(str.pad("ab", 6) + "|")
+    io.println(str.hex(4886715))
+    io.println(str.index_of("hello world", 119))
+    io.println(str.slice("hello world", 6, 11))
+    io.println(str.to_int("-1234"))
+    io.println(str.eq("a" + "b", "ab"))
+    io.println(str.ne("a" + "b", "ab"))
+    io.println(fmt.kv("n=", 7))
+    var rep = str.repeat("呜", 3)
+    io.println(rep + "." + rep)
+
+    io.println("== 4 切片与循环 ==")
+    var s = slice(int, 6)
+    var i = 0
+    while i < s.len { s[i] = i * i i += 1 }
+    var sum = 0
+    for k in 0..s.len { sum += s[k] }
+    io.println(sum)
+    var odd = 0
+    for k in 0..20 by 2 { odd += k }
+    io.println(odd)
+    var breaks = 0
+    for k in 0..100 {
+        if k == 7 { break }
+        breaks += 1
+    }
+    io.println(breaks)
+    io.println(s.len)
+    s[0] = 99
+    io.println(s[0])
+
+    io.println("== 5 结构体 ==")
+    var v: Vec
+    v.x = 1
+    v.y = 2
+    v.tag = "vec"
+    io.println(v.x + v.y)
+    io.println(v.tag)
+    touch(v)
+    io.println(v.y)                       # 传引用：改得到
+    var p: *Vec = mem.alloc(24)
+    p.x = 10 p.y = 20 p.tag = "ptr"
+    bump(p)
+    io.println(p.x)
+    io.println(str.hex(0xDEADBEEF))          # 地址会随系统变，套件里只印常量
+    var head: *Node = mem.alloc(24)
+    head.val = 1
+    var second: *Node = mem.alloc(24)
+    second.val = 2
+    head.next = second
+    io.println(head.next.val + 2)
+
+    io.println("== 6 函数指针与排序 ==")
+    var l = list.new(4)
+    for k in 0..9 { list.push(l, (k * 7) % 9 - 3) }
+    sort.sort(l, sort.cmp_int)
+    io.println(list_str(l))
+    sort.sort(l, sort.cmp_desc)
+    io.println(list_str(l))
+    sort.sort(l, sort.cmp_mod10)
+    io.println(list_str(l))
+
+    io.println("== 7 堆与释放 ==")
+    var kept = 0
+    for k in 0..64 {
+        var b = mem.alloc(16 + k)
+        if b != null { b[0] = k kept += b[0] }
+        mem.free(b)
+    }
+    io.println(kept)
+    io.print("复用后仍分配得动: ")
+    var again = mem.alloc(64)
+    io.println(again != null)
+
+    io.println("== 8 defer ==")
+    scoped()
+    io.println(trace)
+
+    io.println("== 9 记录 ==")
+    note("第一条")
+    note("第二条")
+    io.println(list.len(log_lines))
+    io.println("== 完成 ==")
+    io.println("@@LING-END@@")
+    return 0
+}
+
+fn list_str(l: *list.List) -> str {
+    var n = list.len(l)
+    if n == 0 { return "[]" }
+    var out = "[" + str.num(list.get(l, 0))
+    var i = 1
+    while i < n { out = out + "," + str.num(list.get(l, i)) i += 1 }
+    return out + "]"
+}

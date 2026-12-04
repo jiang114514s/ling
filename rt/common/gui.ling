@@ -1,0 +1,74 @@
+# 翎运行时 · 宿主界面协议
+#
+# 设计目标：写小应用时只需要输出一个名字，宿主就能显示界面。
+# Ling 侧不直接链接 GUI 库；它输出宿主协议，终端会看到文本，
+# 宿主 App 可以把协议渲染成真正的窗口、卡片、按钮、输入框。
+#
+# 协议格式：
+#     @@LING:界面:<窗口号>:<标题>@@
+#     @@LING:文本:<窗口号>:<正文>@@
+#     @@LING:按钮:<窗口号>:<按钮文本>@@
+#     @@LING:按钮结果:<窗口号>:<按钮文本>@@
+#     @@LING:输入:<窗口号>:<提示文本>@@
+#     @@LING:输入结果:<窗口号>:<用户文本>@@
+#     @@LING:状态:<窗口号>:<状态文本>@@
+#     @@LING:提示:<窗口号>:<提示文本>@@
+#     @@LING:刷新:<窗口号>@@
+#     @@LING:关闭界面:<窗口号>@@
+#
+# 同一个窗口号从打开到关闭构成一个小应用会话。
+import "io"
+import "str"
+
+let next_win = 1
+
+fn window(标题: str) -> int {
+    var id = next_win
+    next_win += 1
+    io.println("@@LING:界面:" + str.num(id) + ":" + 标题 + "@@")
+    return id
+}
+
+fn text(win: int, 正文: str) {
+    io.println("@@LING:文本:" + str.num(win) + ":" + 正文 + "@@")
+}
+
+fn number(win: int, 值: int) {
+    text(win, str.num(值))
+}
+
+fn button(win: int, 按钮文本: str) -> int {
+    io.println("@@LING:按钮:" + str.num(win) + ":" + 按钮文本 + "@@")
+    var line = io.read_line()
+    if line.len == 0 and io.eof() { return -1 }
+    io.println("@@LING:按钮结果:" + str.num(win) + ":" + line + "@@")
+    return str.to_int(line)
+}
+
+fn input(win: int, 提示文本: str) -> str {
+    io.println("@@LING:输入:" + str.num(win) + ":" + 提示文本 + "@@")
+    var line = io.read_line()
+    if line.len == 0 and io.eof() { return "" }
+    io.println("@@LING:输入结果:" + str.num(win) + ":" + line + "@@")
+    return line
+}
+
+fn refresh(win: int) {
+    io.println("@@LING:刷新:" + str.num(win) + "@@")
+}
+
+fn clear(win: int) {
+    refresh(win)
+}
+
+fn status(win: int, 状态文本: str) {
+    io.println("@@LING:状态:" + str.num(win) + ":" + 状态文本 + "@@")
+}
+
+fn hint(win: int, 提示文本: str) {
+    io.println("@@LING:提示:" + str.num(win) + ":" + 提示文本 + "@@")
+}
+
+fn close(win: int) {
+    io.println("@@LING:关闭界面:" + str.num(win) + "@@")
+}

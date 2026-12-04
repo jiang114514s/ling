@@ -1,0 +1,42 @@
+# 翎 · utf8 面对**残缺/非法字节**的行为（用 \xHH 注入，源码本身是合法 ASCII）
+# 要求：不死循环、不越界读堆、结果确定 —— 文本处理里畸形输入是常态，
+# 库必须给出「确定且不崩」的答案，而不是靠运气。
+引入 "io"
+引入 "utf8"
+引入 "str"
+引入 "list"
+
+函数 报(名：文本, s：文本) {
+    io.println(名 + " 字节=" + str.num(s.len) + " 字符=" + str.num(utf8.chars(s))
+               + " 宽=" + str.num(utf8.width(s)))
+}
+
+函数 main() -> 整数 {
+    报("半个汉字  ", "\xe4\xbd")
+    报("汉字+半截 ", "\xe4\xbd\xa0\xe4")
+    报("三个续字节", "\x80\x80\x80")
+    报("半个四字节", "\xf0\x9f\x98")
+    报("半个两字节", "\xc3")
+    报("夹杂     ", "a\xe4b\xe4\xbd\xa0c")
+    报("空       ", "")
+
+    ※ 首字节说 3 字节但后面不是续字节 → 按单字节走
+    设 夹 = "a\xe4b\xe4\xbd\xa0c"
+    io.println(utf8.seq_at(夹, 1))
+    io.println(utf8.seq_at(夹, 3))
+    io.println(utf8.byte_of_char(夹, 3))
+    io.println(utf8.char_index(夹, 2))
+    io.println(utf8.char_at(夹, 3))
+    io.println(utf8.nth(夹, 1) 的 len)     ※ 不打印裸非法字节，只钉住长度
+    io.println(utf8.first(夹, 2) 的 len)
+
+    ※ 分词不因畸形字节卡住
+    可变 词 = utf8.words(夹 + " x ")
+    io.println(list.len(词))
+    io.println(utf8.word_at(词, 0) 的 len)
+    io.println(utf8.word_at(词, 1))
+
+    ※ 回调遍历也要能走完
+    io.println(utf8.chars(夹))
+    返回 0
+}

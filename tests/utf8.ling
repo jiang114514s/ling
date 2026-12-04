@@ -1,0 +1,82 @@
+# 翎 · UTF-8 字符级操作回归
+# 中文优先的语言不能只会按字节数：这份用例把「字符视角」逐条钉住。
+引入 "io"
+引入 "utf8"
+引入 "str"
+引入 "list"
+
+可变 遍历计数 = 0
+可变 遍历拼 = ""
+函数 收字符(ctx：*无, c：文本) {
+    遍历计数 += 1
+    遍历拼 = 遍历拼 + c + "."
+}
+
+函数 main() -> 整数 {
+    设 s = "你好，翎！abc"
+    io.println(s.len)                 ※ 字节数
+    io.println(utf8.chars(s))         ※ 字符数
+    io.println(utf8.width(s))         ※ 终端显示宽度（汉字 2 列）
+
+    ※ 按字符切（不是按字节）
+    io.println(utf8.first(s, 3))
+    io.println(utf8.last(s, 3))
+    io.println(utf8.nth(s, 0))
+    io.println(utf8.nth(s, 5))
+    io.println(utf8.char_slice(s, 2, 5))
+
+    ※ 越界不 panic，钳到边界
+    io.println(utf8.char_slice(s, -3, 999))
+    io.println(utf8.first(s, 999))
+    io.println(utf8.nth(s, 999))
+    io.println(utf8.char_at(s, 999))
+
+    ※ 字节 ↔ 字符互转
+    io.println(utf8.byte_of_char(s, 3))
+    io.println(utf8.char_index(s, 9))
+    io.println(utf8.char_index(s, 0))
+
+    ※ 码点
+    io.println(utf8.char_at(s, 1))
+    io.println(utf8.chr(0x7FBD))
+    io.println(utf8.chr(0x41))
+    io.println(utf8.chr(0x4E00))
+
+    ※ 空白分词（含全角空格 U+3000）
+    可变 词 = utf8.words("  你好　世界  ling  ")
+    io.println(list.len(词))
+    io.println(utf8.word_at(词, 0))
+    io.println(utf8.word_at(词, 1))
+    io.println(utf8.word_at(词, 2))
+
+    ※ 对齐：中文表格必须按宽度补
+    io.println(utf8.pad_width("中文", 8) + "|")
+    io.println(utf8.pad_width("ab", 8) + "|")
+    io.println(utf8.pad_width("很长很长很长", 6) + "|")
+
+    ※ ASCII 快判
+    io.println(utf8.is_ascii("abc"))
+    io.println(utf8.is_ascii("a你c"))
+    io.println(utf8.is_ascii(""))
+
+    ※ 单字节/两字节/四字节边界
+    io.println(utf8.seq_len(0x41))
+    io.println(utf8.seq_len(0xC3))
+    io.println(utf8.seq_len(0xE4))
+    io.println(utf8.seq_len(0xF0))
+    io.println(utf8.seq_len(0x80))
+    io.println(utf8.chr(0x1F600) 的 len)
+
+    ※ 回调式遍历（ctx 用不上就传 空）
+    utf8.each("你好a", 空, 收字符)
+    io.println(遍历计数)
+    io.println(遍历拼)
+    utf8.each("", 空, 收字符)
+    io.println(遍历计数)
+
+    ※ 空串
+    io.println(utf8.chars(""))
+    io.println(utf8.width(""))
+    io.println(utf8.first("", 3) 的 len)
+    返回 0
+}

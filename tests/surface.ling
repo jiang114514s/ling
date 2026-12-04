@@ -1,0 +1,157 @@
+# 教程里出现的每个 API 都在这里点一遍：文档说谎时这个文件先编译不过。
+# 顺带当作语言特性示范：字符串拼接不做隐式转换（数字一律先 str.num）。
+import "io"
+import "str"
+import "bytes"
+import "math"
+import "path"
+import "list"
+import "map"
+import "sort"
+import "rand"
+import "json"
+import "time"
+import "args"
+import "env"
+import "fs"
+import "fmt"
+import "test"
+import "utf8"
+
+type Point = struct { x: int, y: int }
+
+fn main() -> int {
+    # ---- 字符串 / 字节缓冲 ----
+    var s = "Mix Cd"
+    var cat = str.num(42) + "|" + str.hex(255) + "|" + str.pad(s, 10) + "|"
+              + str.repeat(s, 2) + "|" + str.slice(s, 0, 3) + "|" + str.trim(" q ") + "|"
+              + str.upper("a") + "|" + str.from_bytes(s.data, 2) + "|"
+              + str.from_cstr(s.data) + "|" + str.cat3("a", "b", "c")
+    io.println("str: " + cat)
+    io.println("str: " + str.num(s.at(0)) + "|" + (str.ne("a", "b") ? "ne" : "eq")
+               + "|" + str.num(s.len) + "|" + str.num(s.count_of(105)) + "|"
+               + str.num(s.index("Cd")) + "|" + (s.contains("Mix") ? "has" : "no"))
+    var b = bytes.new(8)
+    b.put('h')
+    b.put_str("i")
+    b.put_num(7)
+    b.put_le32(1)
+    b.reserve(64)
+    io.println("bytes: " + b.to_str() + " @" + str.num(b.at(0)) + " n=" + str.num(b.len()))
+    b.clear()
+    bytes.free(b)
+
+    # ---- 数值 ----
+    io.println("math: " + str.num(math.abs(-3)) + str.num(math.sign(-3))
+               + str.num(math.min(1, 2)) + str.num(math.max(1, 2)) + str.num(math.clamp(9, 0, 5))
+               + str.num(math.pow(3, 4)) + str.num(math.gcd(12, 18)) + str.num(math.lcm(4, 6))
+               + str.num(math.floordiv(-7, 2)) + str.num(math.mod(-7, 2))
+               + str.num(math.isqrt(144)) + str.num(math.count_primes(30))
+               + str.num(math.ewma(10, 20, 50)))
+    io.println("math: " + str.num(math.is_prime(97)) + " " + str.num(math.is_prime(98)))
+
+    # ---- 路径 / 列表 / 哈希表 / 排序 / 随机 ----
+    io.println("path: " + path.join("a", "b") + " " + path.basename("x/y.ling")
+               + " " + path.dirname("x/y") + " " + path.ext("x.ling") + " " + path.stem("x.ling")
+               + " " + path.norm("a//b/") + " " + path.sep() + " " + (path.is_abs("/x") ? "abs" : "rel"))
+    var l = list.new(2)
+    l.push(3)
+    l.push(1)
+    io.println("list: " + l.to_str() + " pop=" + str.num(l.pop()) + " len=" + str.num(l.len()))
+    l.set(0, 5)
+    l.clear()
+    l.push(9)
+    var nums = slice(int, 3)
+    nums[0] = 7 nums[1] = 2 nums[2] = 5
+    var l2 = list.from_ints(nums)
+    sort.sort(l2, sort.cmp_int)
+    io.println("sort: " + l2.to_str())
+    sort.sort(l2, sort.cmp_desc)
+    io.println("sort: " + l2.to_str())
+    sort.insertion(l2, sort.cmp_int)
+    var r = rand.new(7)
+    io.println("rand: " + str.num(r.next() % 100) + " " + str.num(rand.below(r, 10)))
+    rand.shuffle(r, l2)
+    io.println("shuffle: " + l2.to_str())
+
+    var m = map.new(4)
+    map.put(m, str.hash("k"), 1)
+    io.println("map: " + str.num(map.get(m, str.hash("k"))) + " " + str.num(map.get_or(m, 1, 2))
+               + " n=" + str.num(map.len(m)) + " k0=" + str.num(map.key_at(m, 0))
+               + " v0=" + str.num(map.val_at(m, 0)) + " has=" + (map.has(m, str.hash("k")) ? "y" : "n"))
+
+    # ---- JSON ----
+    var o = json.jobj()
+    json.set(o, "n", json.jnum(1))
+    json.set(o, "s", json.jstr("x"))
+    json.set(o, "b", json.jbool(true))
+    json.set(o, "z", json.jnull())
+    var arr = json.jarr()
+    json.push(arr, json.jnum(2))
+    json.set(o, "a", arr)
+    var txt = json.dump(o)
+    io.println("json: " + txt)
+    var back = json.parse(txt)
+    io.println("json: dig=" + json.dig(back, "s").str + " at0=" + str.num(json.at(arr, 0).num)
+               + " nk=" + str.num(json.nkids(arr)) + " has=" + (json.has(back, "n") ? "y" : "n")
+               + " nullkind=" + str.num(json.jnull().kind))
+
+    # ---- 时间 / 参数 / 环境 / 文件 / 格式化 / 测试 ----
+    var sl = time.sleep_ms(2)
+    io.println("time: up=" + str.num(time.uptime_ms()) + " hms=" + time.hms(12345678)
+               + " sleep=" + str.num(sl))
+    var tm = time.timer()
+    time.start(tm)
+    var acc = 0
+    for i in 0..2000 { acc += i }
+    io.println("time: acc=" + str.num(acc) + " elapsed=" + time.elapsed_str(tm)
+               + " stop=" + str.num(time.stop(tm)))
+    io.println("args: n=" + str.num(args.count()) + " argv0=" + args.argv0()
+               + " user=" + str.num(args.user_count()) + " all=" + args.join(0)
+               + " has=" + str.num(args.has_args()) + " flag=" + str.num(args.flag("--x"))
+               + " v=" + args.value_of("--x"))
+    io.println("env: PATH前8=" + str.slice(env.get("PATH"), 0, 8)
+               + " has=" + str.num(env.has("PATH")) + " n=" + str.num(env.count()) + " e0=" + env.at(0))
+    var p = "/tmp/ling-surface.txt"
+    var buf = slice(byte, 32)
+    var ex = fs.exists("/definitely-not-here")
+    var w = fs.write_str(p, "hello")          # 每步先落成变量，别在一行里链 6 次带副作用的调用
+    var ap = fs.append_str(p, "!")
+    var rd = fs.read(p, buf.data, 32)
+    var txt = fs.read_str(p, buf.data, 32)
+    var fd = fs.open(p, fs.READ)
+    io.println("fs: exists=" + str.num(ex) + " write=" + str.num(w) + " append=" + str.num(ap)
+               + " size=" + str.num(rd) + " 内容=" + txt + " openfd=" + str.num(fd >= 0 ? 1 : 0))
+    fs.close(fd)
+    var lg = fs.log_open("/tmp/ling-tutorial.log")
+    fs.log_line(lg, "一条日志")
+    io.println("fmt: " + fmt.kv("n=", 1) + " " + fmt.line(3) + " " + fmt.pad("a", 3)
+               + " " + fmt.hexline(255) + " " + fmt.join_nums(nums, ","))
+    test.section("surface")
+    test.ok(math.is_prime(2), "最小素数")
+    test.eq_int(map.len(m), 1, "哈希表计数")
+    io.println("test: pass=" + str.num(test.passed()) + " total=" + str.num(test.total())
+               + " fail=" + str.num(test.fail_count()))
+
+    # ---- UTF-8：字符级操作（中文优先的字符串视角）----
+    var zh = "你好，翎！abc"
+    io.println("utf8: " + str.num(utf8.chars(zh)) + "|" + str.num(utf8.width(zh)) + "|"
+               + utf8.first(zh, 3) + "|" + utf8.last(zh, 3) + "|" + utf8.nth(zh, 0) + "|"
+               + utf8.char_slice(zh, 2, 5) + "|" + str.num(utf8.char_at(zh, 1)) + "|"
+               + str.num(utf8.byte_of_char(zh, 3)) + "|" + str.num(utf8.char_index(zh, 9)) + "|"
+               + utf8.chr(0x7FBD) + "|" + str.num(utf8.seq_len(0xE4)) + "|"
+               + utf8.pad_width("中文", 8) + "|" + (utf8.is_ascii("abc") ? "ascii" : "no"))
+    var wl = utf8.words(" 你好　世界 ling ")
+    io.println("utf8: words=" + str.num(list.len(wl)) + "|" + utf8.word_at(wl, 0) + "|"
+               + utf8.word_at(wl, 1) + "|" + str.num(utf8.nth("", 0).len))
+
+    # ---- 结构体：先用后写也合法（类型预登记）----
+    var pt: *Point = alloc(Point)
+    pt.x = 3
+    pt.y = 4
+    io.println("point: " + str.num(pt.x * pt.x + pt.y * pt.y)
+               + " size=" + str.num(sizeof(Point)) + " " + ptest(pt))
+    return test.done()
+}
+
+fn ptest(v: *Point) -> str { return "(" + str.num(v.x) + "," + str.num(v.y) + ")" }
