@@ -420,6 +420,53 @@ LINK-SMOKE=PASS  fixture=10 · rt-mem=42 · rt-io='hello ling' · local-arr=7 ·
 
 `rt-io-num` 是本轮新增的门禁用例，专门钉「整数重载 + str.num + 本地数组」这条链。
 
+### 🟡 第十三步（本轮）：自举产物第一次能完整编出自己 —— 只剩参数入口一个缺口
+
+这一轮把「自举编译器能不能编自己」从 ❌ 推到了**几乎 ✅**。宿主 lingc 编出的
+`bootstrap/lingc.ling` 产物（`tmp/lead/boot*.elf`）现在能完整跑完一次自编译：
+
+```
+C1 enter / C2 tables / C3 primed / C4 linked / C5 scanned
+P1 pending / MAINIDX 442 addr=176828 / P2 patching / P3 linking
+产物 gen1.elf 字节数：178300
+```
+
+修掉的四处硬伤（全部有实测复现记录）：
+
+1. **`init_tables()` 被反复调用，把正在累积的指令流扔掉**
+   `compile()` 开头调一次，`link_prefix_deps → link_mod → compile_module`
+   每编一个库模块又调一次。之前每次都 `bytes.new`，前面的入口桩和函数体全丢，
+   产物被截成只剩入口桩。改成用 `g_tbl_ready` 一次性守卫。
+
+2. **`raw_argc` 的代码生成多了一条 `mov x0, x1`**
+   `enc_ldr_x1()` 名字骗人，它编出来的就是 `ldr x0,[x1]`，值已经在 x0 里。
+   后面再 `mov x0,x1` 会把读到的数抹成地址 —— 实测 `argc` 变成
+   `268435808 = 0x10000160`，正好是 `g_argc` 自己的地址，参数循环于是
+   跑了两亿条指令。
+
+3. **`glob_addr()` 返回的是数据段内偏移，没补 `DATA_VA`**
+   `raw_argc/raw_argv` 两处（`gen_call` 和 `patch_all` 兜底）直接把它当
+   绝对地址装进 x1，读到代码段里去。
+
+4. **`argv_at` 在自举后端上不能走 `p[idx]`**
+   `*` 下标的解引用在自举产物里返回 0（`cast(*int, x)` 也不解引用，
+   只是换类型）。改成 `cast(*int, base)` 存进 `*int` 局部再 `[0]`，
+   再交给 rt 的 `str.from_cstr`。
+
+**当前唯一剩下的缺口**：第 2 代产物（`gen1` 编出的 `gen2`）里，
+`argv_at` 拿到正确的指针但 `str.from_cstr` 返回空串，于是路径为空、
+`fs.read` 返回 -1，打印「读不到源码：」后退出。宿主产物走同一段代码是好的，
+所以差异在「自举后端编译这段代码时生成的指令形状」，不在语义。
+
+下一步定位方向（已确认可复现，直接接着做即可）：
+
+- 在 `argv_at` 里把 `pp`、`n`、`rs.len` 三个数打印出来对比两代产物；
+- 重点看 `str.from_cstr` 内部的 `while p[n] != 0` —— 这是唯一「指针 + 变量下标
+  再比较」的地方，而 `*byte` 的常量偏移在自举后端已经确认会退化成「读地址低字节」；
+- 一旦这处通过，`gen1` 与 `gen2` 就可以直接 `cmp` 求不动点。
+
+---
+
 ### ⬜ 第五步：不动点
 
 ```
